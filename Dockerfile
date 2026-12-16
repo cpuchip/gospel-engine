@@ -6,12 +6,12 @@
 # Production deploy: Dokploy points directly at this Dockerfile (no compose).
 # Local testing: see docker-compose.local.yml for a Postgres+server stack.
 
-ARG GO_VERSION=1.26
-ARG ALPINE_VERSION=3.20
+ARG GO_VERSION=1.27
+ARG ALPINE_VERSION=3.25
 ARG VERSION=dev
 
 # ---------- builder ----------
-FROM golang:${GO_VERSION}-alpine AS builder
+FROM golang:${GO_VERSION}-alpine${ALPINE_VERSION} AS builder
 RUN apk add --no-cache git ca-certificates
 WORKDIR /build
 
