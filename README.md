@@ -72,3 +72,12 @@ Each `stdy_` token carries a rate limit (`api_tokens.rate_limit`, default 600 re
 ## Search and semantic embeddings
 
 Search runs entirely server-side, so semantic results are identical whether the caller used the HTTP MCP endpoint, the stdio client, or the REST API. Query-time embeddings use an OpenAI-compatible backend (`EMBEDDING_URL`, default `nomic-embed-text-v1.5`); when that backend is unreachable, keyword and hybrid search still work and semantic degrades gracefully (see `/api/health`).
+
+## Releasing changes to `main`
+
+Pushing to `main` deploys the server and rebuilds the `gospel-mcp` binaries served from `/download/gospel-mcp-*`, so anyone who downloads the program after that gets the new one. Before pushing to `main`:
+
+1. Run the new `gospel-mcp` against the live server for a handful of calls.
+2. Run the previous `gospel-mcp` (built from the current `main`) against a local copy of the new server for a handful of calls.
+
+`gospel-mcp` can update itself at startup when the server reports a different version. Default builds all report `dev`, so this does nothing unless `VERSION` is set. Never set `VERSION` for the server image without building the client binaries with the same value: the client would download and restart at every start.
