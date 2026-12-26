@@ -149,11 +149,30 @@ func TestSearchPageEndToEndAgainstPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Fake embedding server.
+	// Fake embedding server: rejects queries longer than 40 characters (400)
+	// while staying healthy for Ping (/models) and short queries.
 	qVec := make([]float32, 768)
 	qVec[0] = 1
 	embSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/models" || r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "test"}}})
+			return
+		}
+		var body struct {
+			Input any `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if s, ok := body.Input.(string); ok && len(s) > 40 {
+			http.Error(w, "input too long", http.StatusBadRequest)
+			return
+		}
+		if arr, ok := body.Input.([]any); ok && len(arr) > 0 {
+			if s, ok := arr[0].(string); ok && len(s) > 40 {
+				http.Error(w, "input too long", http.StatusBadRequest)
+				return
+			}
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"embedding": qVec}}})
 	}))
 	defer embSrv.Close()
@@ -472,6 +491,27 @@ func TestSearchPageEndToEndAgainstPostgres(t *testing.T) {
 	}
 	if webURL, _ := sv[0].(map[string]any)["web_url"].(string); !strings.HasPrefix(webURL, "https://www.churchofjesuschrist.org/") {
 		t.Errorf("strongs verse web_url = %q", webURL)
+	}
+
+	// A single refused query (too long for the embedder) must NOT trip the
+	// global semantic gate for everyone else: Ping still succeeds, so the next
+	// normal semantic query stays 200, while a refused hybrid query still sets
+	// semantic_unavailable=true for that one response.
+	longQ := url.QueryEscape(strings.Repeat("loved ", 12))
+	code, _, _ = apiCall("/search/api/search?q=" + longQ + "&mode=semantic")
+	if code != http.StatusServiceUnavailable {
+		t.Errorf("long refused semantic query: status %d, want 503", code)
+	}
+	code, shortSem, _ := apiCall("/search/api/search?q=loved&mode=semantic")
+	if code != http.StatusOK {
+		t.Errorf("normal semantic query right after one refused query: status %d, want 200 (global gate tripped!)", code)
+	}
+	if res, _ := shortSem["results"].([]any); len(res) == 0 {
+		t.Errorf("normal semantic query after refused query returned 0 results")
+	}
+	code, longHyb, _ := apiCall("/search/api/search?q=" + longQ + "&mode=hybrid")
+	if code != http.StatusOK || longHyb["semantic_unavailable"] != true {
+		t.Errorf("long hybrid query fallback: code=%d semantic_unavailable=%v", code, longHyb["semantic_unavailable"])
 	}
 
 	// When the embedding server goes down mid-run, semantic search must NOT leak

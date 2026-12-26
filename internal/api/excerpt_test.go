@@ -58,6 +58,34 @@ func TestSearchPageExcerptsAndRawSnippetCompat(t *testing.T) {
 				"# Faith", "## Lecture", "<a id=", "**",
 			},
 		},
+		{
+			name:      "tg_nested_brackets_link",
+			raw:       "# Well\n\nSee also [Well [adjective, adverb]](well-adjective-adverb.md) and [Good](good.md).",
+			query:     "well",
+			wantSub:   "Well [adjective, adverb]",
+			forbidSub: []string{".md", "]("},
+		},
+		{
+			name:      "manual_multiline_link_and_list_heading",
+			raw:       "# Overview\n\n- ## [Conversion Is Our Goal \\\nTogether](conversion-is-our-goal.md)\n\nLive the gospel each day.",
+			query:     "zzznomatch",
+			wantSub:   "Conversion Is Our Goal",
+			forbidSub: []string{".md", "](", "## "},
+		},
+		{
+			name:      "old_talk_council_byline",
+			raw:       "# Testimony\n\nOf the Council of the Twelve\n\nOf the First Council of the Seventy\n\nMy brothers and sisters, I bear witness of the Restoration.",
+			query:     "zzznomatch",
+			wantSub:   "My brothers and sisters, I bear witness",
+			forbidSub: []string{"Of the Council", "Of the First Council"},
+		},
+		{
+			name:      "bd_samson_preserved",
+			raw:       "# Samson\n\nOf the sun. Son of Manoah, of the tribe of Dan.",
+			query:     "zzznomatch",
+			wantSub:   "Of the sun. Son of Manoah",
+			forbidSub: []string{"# Samson"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := makeExcerpt(tc.raw, tc.query, 300)

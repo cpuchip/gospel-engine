@@ -163,7 +163,7 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 // ============================================================================
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
-	q, mode, results, ok := s.runSearchQuery(w, r)
+	q, mode, results, semUnavailable, ok := s.runSearchQuery(w, r)
 	if !ok {
 		return
 	}
@@ -172,17 +172,17 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		"mode":    string(mode),
 		"results": results,
 	}
-	if mode == search.ModeHybrid && !s.Searcher.SemanticEnabled() {
+	if mode == search.ModeHybrid && semUnavailable {
 		resp["semantic_unavailable"] = true
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) runSearchQuery(w http.ResponseWriter, r *http.Request) (string, search.Mode, []search.Result, bool) {
+func (s *Server) runSearchQuery(w http.ResponseWriter, r *http.Request) (string, search.Mode, []search.Result, bool, bool) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
 		http.Error(w, "missing q", http.StatusBadRequest)
-		return "", "", nil, false
+		return "", "", nil, false, false
 	}
 	mode := search.Mode(strings.ToLower(r.URL.Query().Get("mode")))
 	if mode == "" {
@@ -204,7 +204,7 @@ func (s *Server) runSearchQuery(w http.ResponseWriter, r *http.Request) (string,
 		v, err := strconv.Atoi(raw)
 		if err != nil || v <= 0 || v > 9999 {
 			http.Error(w, fmt.Sprintf("invalid from_year %q: must be a year between 1 and 9999", raw), http.StatusBadRequest)
-			return "", "", nil, false
+			return "", "", nil, false, false
 		}
 		fromYear = v
 	}
@@ -212,7 +212,7 @@ func (s *Server) runSearchQuery(w http.ResponseWriter, r *http.Request) (string,
 		v, err := strconv.Atoi(raw)
 		if err != nil || v <= 0 || v > 9999 {
 			http.Error(w, fmt.Sprintf("invalid to_year %q: must be a year between 1 and 9999", raw), http.StatusBadRequest)
-			return "", "", nil, false
+			return "", "", nil, false, false
 		}
 		toYear = v
 	}
@@ -220,7 +220,7 @@ func (s *Server) runSearchQuery(w http.ResponseWriter, r *http.Request) (string,
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	results, err := s.Searcher.Search(ctx, search.Options{
+	results, semUnavailable, err := s.Searcher.SearchWithStatus(ctx, search.Options{
 		Query:      q,
 		Mode:       mode,
 		Sources:    sources,
@@ -236,17 +236,17 @@ func (s *Server) runSearchQuery(w http.ResponseWriter, r *http.Request) (string,
 		var filterErr *search.InvalidFilterError
 		if errors.As(err, &filterErr) {
 			http.Error(w, filterErr.Error(), http.StatusBadRequest)
-			return "", "", nil, false
+			return "", "", nil, false, false
 		}
 		log.Printf("search failed (mode=%s): %v", mode, err)
 		if mode == search.ModeSemantic {
 			http.Error(w, "Search by meaning is not available right now. Try exact words instead.", http.StatusServiceUnavailable)
-			return "", "", nil, false
+			return "", "", nil, false, false
 		}
 		http.Error(w, "Search failed. Try again in a moment.", http.StatusInternalServerError)
-		return "", "", nil, false
+		return "", "", nil, false, false
 	}
-	return q, mode, results, true
+	return q, mode, results, semUnavailable, true
 }
 
 // ============================================================================

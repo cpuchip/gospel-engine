@@ -5,25 +5,99 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	maxExcerptSourceBytes = 256 << 10 // cap per-record cleaning cost on huge chapters
+	maxExcerptQueryWords  = 16
 )
 
 var (
-	mdImageRe   = regexp.MustCompile(`!\[[^\]]*\]\([^)]*\)`)
-	headingRe   = regexp.MustCompile(`^#{1,6}\s+`)
-	hrLineRe    = regexp.MustCompile(`^\s*([-*_]\s*){3,}$`)
-	bareNumRe   = regexp.MustCompile(`^\s*\d+(\\\.)?(\.\d+)*\.?\s*$`)
-	boldStarRe  = regexp.MustCompile(`\*\*([^*]+)\*\*`)
-	boldUnderRe = regexp.MustCompile(`__([^_]+)__`)
-	italStarRe  = regexp.MustCompile(`\*([^*\n]+)\*`)
+	headingRe     = regexp.MustCompile(`^#{1,6}\s+`)
+	listHeadingRe = regexp.MustCompile(`^[-*]\s+#{1,6}\s+`)
+	hrLineRe      = regexp.MustCompile(`^\s*([-*_]\s*){3,}$`)
+	bareNumRe     = regexp.MustCompile(`^\s*\d+(\\\.)?(\.\d+)*\.?\s*$`)
+	boldStarRe    = regexp.MustCompile(`\*\*([^*]+)\*\*`)
+	boldUnderRe   = regexp.MustCompile(`__([^_]+)__`)
+	italStarRe    = regexp.MustCompile(`\*([^*\n]+)\*`)
 )
+
+// unwrapMarkdownLinks replaces markdown images `![alt](url)` with "" and
+// markdown links `[label](url)` with `label`, handling nested brackets inside
+// the label (e.g. `[Well [adjective, adverb]](well-adjective-adverb.md)`) and
+// labels that span multiple lines. Runs in O(n) with bounded lookahead.
+func unwrapMarkdownLinks(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	n := len(s)
+	i := 0
+	for i < n {
+		isImg := false
+		start := i
+		if s[i] == '!' && i+1 < n && s[i+1] == '[' {
+			isImg = true
+			i++
+		}
+		if s[i] == '[' {
+			// Find matching ']' with balanced nested brackets (max 2000 bytes for long image alt text).
+			depth := 1
+			j := i + 1
+			limit := min(n, i+2000)
+			for j < limit && depth > 0 {
+				switch s[j] {
+				case '\\':
+					j += 2
+					continue
+				case '[':
+					depth++
+				case ']':
+					depth--
+				}
+				j++
+			}
+			if depth == 0 && j < n && s[j] == '(' {
+				// Find matching ')' for the URL (max 600 bytes).
+				pDepth := 1
+				k := j + 1
+				urlLimit := min(n, j+600)
+				for k < urlLimit && pDepth > 0 {
+					switch s[k] {
+					case '\\':
+						k += 2
+						continue
+					case '(':
+						pDepth++
+					case ')':
+						pDepth--
+					}
+					k++
+				}
+				if pDepth == 0 {
+					if !isImg {
+						label := s[i+1 : j-1]
+						// Collapse line-continuation backslashes and newlines inside multi-line link labels.
+						label = strings.ReplaceAll(label, "\\\n", " ")
+						label = strings.ReplaceAll(label, "\n", " ")
+						b.WriteString(strings.TrimSpace(label))
+					}
+					i = k
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[start])
+		i = start + 1
+	}
+	return b.String()
+}
 
 // cleanInlineMarkdown removes markdown/HTML formatting from a line while
 // keeping every word and punctuation character (including dashes) verbatim.
 func cleanInlineMarkdown(s string) string {
-	s = mdImageRe.ReplaceAllString(s, "")
 	s = supRe.ReplaceAllString(s, "")
 	s = anchorRe.ReplaceAllString(s, "")
-	s = mdLinkRe.ReplaceAllString(s, "$1")
+	s = unwrapMarkdownLinks(s)
 	s = tagRe.ReplaceAllString(s, "")
 	s = strings.NewReplacer(`\[`, "[", `\]`, "]", `\.`, ".", `\*`, "*").Replace(s)
 	// Unwrap paired bold/italic markers (two passes handle ***text***).
@@ -44,13 +118,27 @@ func isPreambleByline(line string) bool {
 	if l == "" || len([]rune(l)) > 140 {
 		return false
 	}
+	// Never drop a real sentence such as "Of the sun. Son of Manoah..." in the
+	// Bible Dictionary: standalone office bylines do not contain mid-line
+	// sentence breaks.
+	if strings.Contains(l, ". ") && !strings.HasPrefix(strings.ToLower(l), "by ") && !strings.HasPrefix(strings.ToLower(l), "presented by ") {
+		return false
+	}
 	low := strings.ToLower(l)
 	for _, p := range []string{
 		"by elder ", "by president ", "by sister ", "by brother ", "by bishop ",
-		"presented by ", "of the quorum of the twelve", "of the first presidency",
-		"first counselor in ", "second counselor in ", "president of the church",
-		"general young ", "general relief society", "general primary", "general sunday school",
-		"presiding bishop", "emeritus general authority",
+		"presented by ",
+		"of the quorum of the twelve", "of the council of the twelve",
+		"of the presidency of the ",
+		"of the first council of the seventy", "of the first quorum of the seventy",
+		"of the second quorum of the seventy", "of the quorum of the seventy",
+		"of the seventy", "of the first presidency", "of the presiding bishopric",
+		"assistant to the council of the twelve", "assistant to the twelve",
+		"patriarch to the church", "president of the ",
+		"first counselor", "second counselor", "counselor in the ",
+		"member of the ", "general young ", "general relief society",
+		"general primary", "general sunday school", "presiding bishop",
+		"emeritus general authority",
 	} {
 		if strings.HasPrefix(low, p) {
 			return true
@@ -69,13 +157,24 @@ func isPreambleByline(line string) bool {
 // paragraph breaks, words, and dashes.
 func cleanDisplayProse(raw string) string {
 	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	// Unwrap multi-line links and strip images across line boundaries first,
+	// preserving audio lines for the line-level filter below.
 	lines := strings.Split(s, "\n")
-	out := make([]string, 0, len(lines))
+	filtered := make([]string, 0, len(lines))
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if isAudioLine(trimmed) || hrLineRe.MatchString(trimmed) {
 			continue
 		}
+		filtered = append(filtered, line)
+	}
+	s = unwrapMarkdownLinks(strings.Join(filtered, "\n"))
+	lines = strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		trimmed = strings.TrimSuffix(trimmed, `\`)
+		trimmed = listHeadingRe.ReplaceAllString(trimmed, "")
 		trimmed = headingRe.ReplaceAllString(trimmed, "")
 		cleaned := strings.TrimSpace(cleanInlineMarkdown(trimmed))
 		if cleaned == "" {
@@ -108,8 +207,10 @@ func extractQueryWords(query string) []string {
 		if len([]rune(w)) < 2 {
 			return
 		}
-		all = append(all, w)
-		if !excerptStopWords[w] {
+		if len(all) < maxExcerptQueryWords {
+			all = append(all, w)
+		}
+		if !excerptStopWords[w] && len(significant) < maxExcerptQueryWords {
 			significant = append(significant, w)
 		}
 	}
@@ -135,15 +236,36 @@ func makeExcerpt(raw, query string, maxRunes int) string {
 	if maxRunes <= 0 {
 		maxRunes = 300
 	}
+	if len(raw) > maxExcerptSourceBytes {
+		// Trim safely on a UTF-8 rune boundary.
+		cut := maxExcerptSourceBytes
+		for cut > 0 && !utf8.RuneStart(raw[cut]) {
+			cut--
+		}
+		raw = raw[:cut]
+	}
 	s := strings.ReplaceAll(raw, "\r\n", "\n")
+
+	// Drop audio/HR lines before unwrapping multi-line links so audio labels
+	// never leak into prose.
+	rawLines := strings.Split(s, "\n")
+	pre := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		trimmed := strings.TrimSpace(line)
+		if isAudioLine(trimmed) || hrLineRe.MatchString(trimmed) {
+			continue
+		}
+		pre = append(pre, line)
+	}
+	s = unwrapMarkdownLinks(strings.Join(pre, "\n"))
 	lines := strings.Split(s, "\n")
 
 	var bodyParts []string
 	var headingFallback []string
 	seenBody := false
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || isAudioLine(trimmed) || hrLineRe.MatchString(trimmed) || bareNumRe.MatchString(trimmed) {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line), `\`))
+		if trimmed == "" || bareNumRe.MatchString(trimmed) {
 			continue
 		}
 		if headingRe.MatchString(trimmed) {
@@ -155,6 +277,9 @@ func makeExcerpt(raw, query string, maxRunes int) string {
 				headingFallback = append(headingFallback, h)
 			}
 			continue
+		}
+		if listHeadingRe.MatchString(trimmed) {
+			trimmed = strings.TrimSpace(listHeadingRe.ReplaceAllString(trimmed, ""))
 		}
 		cleaned := strings.TrimSpace(cleanInlineMarkdown(trimmed))
 		if cleaned == "" || bareNumRe.MatchString(cleaned) {
@@ -229,11 +354,11 @@ func findFirstQueryWord(prose string, words []string) int {
 	if bestByte < 0 {
 		return -1
 	}
-	return len([]rune(low[:bestByte]))
+	return utf8.RuneCountInString(low[:bestByte])
 }
 
 func findWordStart(haystack, needle string) int {
-	// Prefer a word-boundary match first.
+	// Prefer a word-boundary match first, checking the preceding rune in O(1).
 	off := 0
 	for {
 		i := strings.Index(haystack[off:], needle)
@@ -244,8 +369,8 @@ func findWordStart(haystack, needle string) int {
 		if pos == 0 {
 			return pos
 		}
-		prev := []rune(haystack[:pos])
-		if len(prev) == 0 || !unicode.IsLetter(prev[len(prev)-1]) {
+		r, _ := utf8.DecodeLastRuneInString(haystack[:pos])
+		if !unicode.IsLetter(r) {
 			return pos
 		}
 		off = pos + len(needle)

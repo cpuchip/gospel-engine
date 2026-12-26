@@ -66,7 +66,7 @@ type searchPageResult struct {
 // and raw snippet to /api/search, plus a cleaned ~300-rune excerpt built from
 // the full text of the returned hits (leaving /api/search byte-for-byte intact).
 func (s *Server) handleSearchPageSearch(w http.ResponseWriter, r *http.Request) {
-	q, mode, results, ok := s.runSearchQuery(w, r)
+	q, mode, results, semUnavailable, ok := s.runSearchQuery(w, r)
 	if !ok {
 		return
 	}
@@ -103,7 +103,7 @@ func (s *Server) handleSearchPageSearch(w http.ResponseWriter, r *http.Request) 
 		"mode":    string(mode),
 		"results": out,
 	}
-	if mode == search.ModeHybrid && !s.Searcher.SemanticEnabled() {
+	if mode == search.ModeHybrid && semUnavailable {
 		resp["semantic_unavailable"] = true
 	}
 	writeJSON(w, http.StatusOK, resp)

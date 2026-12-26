@@ -192,11 +192,19 @@ type Options struct {
 // Search runs the requested search, then decorates each result's source links
 // according to LinkMode (web URL / file path / both).
 func (s *Searcher) Search(ctx context.Context, opt Options) ([]Result, error) {
-	res, err := s.searchRaw(ctx, opt)
+	res, _, err := s.SearchWithStatus(ctx, opt)
+	return res, err
+}
+
+// SearchWithStatus runs the requested search and also reports whether hybrid
+// mode fell back to keyword-only because semantic search was unavailable or
+// failed for this query.
+func (s *Searcher) SearchWithStatus(ctx context.Context, opt Options) ([]Result, bool, error) {
+	res, semUnavailable, err := s.searchRaw(ctx, opt)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return s.decorate(res), nil
+	return s.decorate(res), semUnavailable, nil
 }
 
 // decorate applies LinkMode to each result's source reference.
@@ -246,39 +254,42 @@ func webURLFromFilePath(fp string) string {
 	return "https://www.churchofjesuschrist.org/study/" + parts[1] + "?lang=" + parts[0]
 }
 
-// searchRaw runs the requested search and returns merged, sorted results.
-func (s *Searcher) searchRaw(ctx context.Context, opt Options) ([]Result, error) {
+// searchRaw runs the requested search and returns merged, sorted results plus
+// whether hybrid mode fell back to keyword-only for this request.
+func (s *Searcher) searchRaw(ctx context.Context, opt Options) ([]Result, bool, error) {
 	rOpt, err := s.resolveOptions(ctx, opt)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	switch rOpt.Mode {
 	case ModeKeyword:
-		return s.keyword(ctx, rOpt)
+		res, err := s.keyword(ctx, rOpt)
+		return res, false, err
 	case ModeSemantic:
 		client := s.semanticClient(ctx)
 		if client == nil {
-			return nil, fmt.Errorf("semantic search disabled (embedding backend unavailable)")
+			return nil, true, fmt.Errorf("semantic search disabled (embedding backend unavailable)")
 		}
-		return s.semantic(ctx, client, rOpt)
+		res, err := s.semantic(ctx, client, rOpt)
+		return res, err != nil, err
 	case ModeHybrid:
 		kw, err := s.keyword(ctx, rOpt)
 		if err != nil {
-			return nil, fmt.Errorf("keyword: %w", err)
+			return nil, false, fmt.Errorf("keyword: %w", err)
 		}
 		client := s.semanticClient(ctx)
 		if client == nil {
-			return kw, nil
+			return kw, true, nil
 		}
 		sem, err := s.semantic(ctx, client, rOpt)
 		if err != nil {
 			// Fall back to keyword-only on semantic failure.
-			return kw, nil
+			return kw, true, nil
 		}
-		return rrfMerge(kw, sem, rOpt.Limit), nil
+		return rrfMerge(kw, sem, rOpt.Limit), false, nil
 	default:
-		return nil, fmt.Errorf("unknown search mode: %s", rOpt.Mode)
+		return nil, false, fmt.Errorf("unknown search mode: %s", rOpt.Mode)
 	}
 }
 
@@ -446,7 +457,14 @@ func (s *Searcher) semantic(ctx context.Context, client *embed.Client, opt resol
 	vec, err := client.EmbedQuery(ctx, opt.Query)
 	if err != nil {
 		if ctx.Err() == nil {
-			s.markSemanticDown()
+			// Only flip the global semantic gate off if a short health ping also
+			// fails; a single refused query (e.g. too long for the model) must
+			// not disable semantic search for everyone else.
+			pingCtx, pingCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if client.Ping(pingCtx) != nil {
+				s.markSemanticDown()
+			}
+			pingCancel()
 		}
 		return nil, fmt.Errorf("embedding query: %w", err)
 	}

@@ -347,7 +347,9 @@ func (h *Handler) checkPost(w http.ResponseWriter, r *http.Request) *session {
 	}
 	s := h.currentSession(r.Context(), r)
 	if s == nil {
-		h.setCookie(w, "engine_session", "", -1)
+		if _, err := r.Cookie(h.cookie("engine_session")); err == nil {
+			h.setCookie(w, "engine_session", "", -1)
+		}
 		http.Redirect(w, r, "/keys", http.StatusSeeOther)
 		return nil
 	}
@@ -582,7 +584,9 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	s := h.currentSession(r.Context(), r)
 	if s == nil {
-		h.setCookie(w, "engine_session", "", -1)
+		if _, err := r.Cookie(h.cookie("engine_session")); err == nil {
+			h.setCookie(w, "engine_session", "", -1)
+		}
 		http.Redirect(w, r, dest, http.StatusSeeOther)
 		return
 	}

@@ -335,12 +335,16 @@ func TestSafeNextPathAndCookie(t *testing.T) {
 	}
 
 	// Expired-session logout with next=/search goes to /search; unsafe next goes to /keys.
+	// Without a session cookie (e.g. cross-site POST), logout must NOT emit a clearing Set-Cookie.
 	req := httptest.NewRequest(http.MethodPost, "/auth/logout", strings.NewReader("next=%2Fsearch"))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/search" {
 		t.Errorf("expired-session logout next=/search: %d -> %q, want 303 /search", rec.Code, rec.Header().Get("Location"))
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Errorf("logout without session cookie should not emit Set-Cookie, got %+v", rec.Result().Cookies())
 	}
 	req = httptest.NewRequest(http.MethodPost, "/auth/logout", strings.NewReader("next=https%3A%2F%2Fevil.example"))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
