@@ -13,7 +13,7 @@ import (
 // the staged one into place, and run the replacement as a child process with
 // stdio attached. Waiting on the child keeps stdio MCP hosts connected until
 // the replacement exits.
-func swapAndReexec(exe, staged, fromVersion string) error {
+func swapAndReexec(exe, staged, fromVersion string, beforeExec func()) error {
 	prev := exe + ".prev"
 	_ = os.Remove(prev)
 	if err := os.Rename(exe, prev); err != nil {
@@ -22,6 +22,9 @@ func swapAndReexec(exe, staged, fromVersion string) error {
 	if err := os.Rename(staged, exe); err != nil {
 		_ = os.Rename(prev, exe)
 		return fmt.Errorf("renaming staged into place: %w", err)
+	}
+	if beforeExec != nil {
+		beforeExec()
 	}
 	cmd := exec.Command(exe, os.Args[1:]...)
 	cmd.Stdin = os.Stdin

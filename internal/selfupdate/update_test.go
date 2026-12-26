@@ -1,11 +1,13 @@
 package selfupdate
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIsValidSHA256(t *testing.T) {
@@ -48,5 +50,69 @@ func TestCreateStageFilePreservesExt(t *testing.T) {
 	}
 	if runtime.GOOS == "windows" && !strings.HasSuffix(stage, ".exe") {
 		t.Errorf("windows stage file %q must keep .exe suffix", stage)
+	}
+}
+
+func TestCleanStaleStageFiles(t *testing.T) {
+	dir := t.TempDir()
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	exe := filepath.Join(dir, "gospel-mcp"+ext)
+	oldStage := filepath.Join(dir, "gospel-mcp.new-old"+ext)
+	freshStage := filepath.Join(dir, "gospel-mcp.new-fresh"+ext)
+	other := filepath.Join(dir, "other.txt")
+	for _, p := range []string{exe, oldStage, freshStage, other} {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	past := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(oldStage, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	cleanStaleStageFiles(exe, time.Hour)
+
+	if _, err := os.Stat(oldStage); !os.IsNotExist(err) {
+		t.Errorf("stale stage file was not removed")
+	}
+	for _, keep := range []string{exe, freshStage, other} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Errorf("expected %s to remain, got err=%v", keep, err)
+		}
+	}
+}
+
+func TestSwapAndReexecRollbackOnStartFailure(t *testing.T) {
+	dir := t.TempDir()
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	exe := filepath.Join(dir, "gospel-mcp"+ext)
+	staged := filepath.Join(dir, "gospel-mcp.new-bad"+ext)
+	orig := []byte("original-working-binary-bytes")
+	bad := []byte("not-a-valid-executable-format")
+	if err := os.WriteFile(exe, orig, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Non-executable bytes: on Unix chmod 0644 (not executable) guarantees
+	// syscall.Exec fails with EACCES; on Windows invalid PE fails CreateProcess.
+	if err := os.WriteFile(staged, bad, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := swapAndReexec(exe, staged, "1.0.0", nil)
+	if err == nil {
+		t.Fatalf("expected swapAndReexec to fail for non-executable staged file")
+	}
+	got, rerr := os.ReadFile(exe)
+	if rerr != nil {
+		t.Fatalf("reading exe after rollback: %v", rerr)
+	}
+	if !bytes.Equal(got, orig) {
+		t.Errorf("exe was not rolled back after failed start: got %q, want %q", got, orig)
 	}
 }

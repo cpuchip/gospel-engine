@@ -4,12 +4,22 @@
 // On startup the client checks /api/version, compares against its own
 // build-time version, and replaces itself if different.
 //
+// Trust model: the SHA-256 checksum comes from the same server as the binary.
+// It protects against a truncated, corrupted, or wrong download (such as a
+// proxy HTML error page), not against someone who controls the server.
+//
 // Safeguards:
+//   - Bounded timeouts: 5s for /api/version, 25s overall cap for the entire
+//     update (with up to 15s inside that budget for the startup check)
 //   - Mandatory SHA-256 verification before swap (refuses updates when the
 //     server provides no checksum or the downloaded file does not match)
-//   - Pre-swap execution check (`--version`) before touching the current binary
+//   - Disk checksum check before download and right before swap so identical
+//     binaries are never re-downloaded and concurrent starts keep .prev intact
+//   - Pre-swap execution check (`--version` must exit 0 and report the exact
+//     version the server advertised) before touching the current binary
 //   - Single-update guard (`GOSPEL_UPDATED_FROM_VERSION`) to prevent loops
 //   - Previous binary kept as `<self>.prev` for rollback
+//   - Stale `.new-*` leftovers older than 1 hour cleaned up automatically
 //   - GOSPEL_AUTO_UPDATE=false disables updates entirely
 //   - GOSPEL_AUTO_UPDATE_GATE=first-run requires the user to have used the
 //     binary at least once (sentinel `<self>.first-run-ok`) before any
@@ -33,7 +43,13 @@ import (
 	"time"
 )
 
-const updatedFromEnv = "GOSPEL_UPDATED_FROM_VERSION"
+const (
+	updatedFromEnv      = "GOSPEL_UPDATED_FROM_VERSION"
+	overallTimeout      = 25 * time.Second
+	versionCheckTimeout = 5 * time.Second
+	startCheckTimeout   = 15 * time.Second
+	staleStageMaxAge    = time.Hour
+)
 
 type versionResp struct {
 	Version  string            `json:"version"`
@@ -67,6 +83,9 @@ func Check(serverURL, currentVersion string) error {
 	// Drop the sentinel so the NEXT run is allowed to update.
 	defer touchSentinel(sentinel)
 
+	// Clean up stale stage leftovers from prior killed runs.
+	cleanStaleStageFiles(exe, staleStageMaxAge)
+
 	// First-run gate: no auto-update until the user has run the binary
 	// successfully at least once.
 	if os.Getenv("GOSPEL_AUTO_UPDATE_GATE") != "off" {
@@ -75,17 +94,32 @@ func Check(serverURL, currentVersion string) error {
 		}
 	}
 
-	cli := &http.Client{Timeout: 30 * time.Second}
-	resp, err := cli.Get(strings.TrimRight(serverURL, "/") + "/api/version")
+	overallCtx, overallCancel := context.WithTimeout(context.Background(), overallTimeout)
+	defer overallCancel()
+
+	cli := &http.Client{}
+	verCtx, verCancel := context.WithTimeout(overallCtx, versionCheckTimeout)
+	req, err := http.NewRequestWithContext(verCtx, http.MethodGet, strings.TrimRight(serverURL, "/")+"/api/version", nil)
 	if err != nil {
+		verCancel()
+		return fmt.Errorf("version request: %w", err)
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		verCancel()
 		return fmt.Errorf("version check: %w", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("version endpoint returned %d", resp.StatusCode)
-	}
 	var v versionResp
-	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+	statusCode := resp.StatusCode
+	if statusCode == http.StatusOK {
+		err = json.NewDecoder(resp.Body).Decode(&v)
+	}
+	resp.Body.Close()
+	verCancel()
+	if statusCode != http.StatusOK {
+		return fmt.Errorf("version endpoint returned %d", statusCode)
+	}
+	if err != nil {
 		return fmt.Errorf("decode version: %w", err)
 	}
 	if v.Version == "" || v.Version == currentVersion {
@@ -100,6 +134,13 @@ func Check(serverURL, currentVersion string) error {
 	want := strings.TrimSpace(v.SHA[binName])
 	if !isValidSHA256(want) {
 		return fmt.Errorf("server provided no valid sha256 for %s", binName)
+	}
+
+	// If the binary currently on disk already matches the server's checksum,
+	// there is nothing to download or swap (prevents cross-start loops and
+	// unnecessary overwrites of .prev).
+	if curSum, err := sha256File(exe); err == nil && strings.EqualFold(curSum, want) {
+		return nil
 	}
 
 	dlURL := strings.TrimRight(serverURL, "/") + "/download/" + binName
@@ -117,7 +158,7 @@ func Check(serverURL, currentVersion string) error {
 		}
 	}()
 
-	if err := download(cli, dlURL, stage); err != nil {
+	if err := download(overallCtx, cli, dlURL, stage); err != nil {
 		return err
 	}
 
@@ -134,8 +175,32 @@ func Check(serverURL, currentVersion string) error {
 		_ = err
 	}
 
-	if err := verifyStagedBinary(stage); err != nil {
+	if err := verifyStagedBinary(overallCtx, stage, v.Version); err != nil {
 		return fmt.Errorf("staged binary failed start check: %w", err)
+	}
+
+	// Acquire an exclusive lock file around the final disk check + swap so
+	// concurrent starts can never race and overwrite .prev with the new binary.
+	unlock, locked, err := acquireSwapLock(exe, 2*time.Minute)
+	if err != nil {
+		return fmt.Errorf("swap lock: %w", err)
+	}
+	if !locked {
+		return nil // a sibling process is swapping right now
+	}
+	unlocked := false
+	release := func() {
+		if !unlocked {
+			unlocked = true
+			unlock()
+		}
+	}
+	defer release()
+
+	// Re-check disk under the lock: if a sibling finished the same update
+	// while we were downloading, keep its swap and original .prev.
+	if curSum, err := sha256File(exe); err == nil && strings.EqualFold(curSum, want) {
+		return nil
 	}
 
 	fromVer := currentVersion
@@ -143,11 +208,45 @@ func Check(serverURL, currentVersion string) error {
 		fromVer = "unknown"
 	}
 	removeStage = false
-	if err := swapAndReexec(exe, stage, fromVer); err != nil {
+	if err := swapAndReexec(exe, stage, fromVer, release); err != nil {
 		_ = os.Remove(stage)
 		return err
 	}
 	return nil
+}
+
+// acquireSwapLock atomically creates <exe>.update.lock using O_CREATE|O_EXCL.
+// Returns locked=false if another process currently holds a fresh lock.
+func acquireSwapLock(exe string, staleAfter time.Duration) (unlock func(), locked bool, err error) {
+	lockPath := exe + ".update.lock"
+	tryCreate := func() (bool, error) {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			if os.IsExist(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		_ = f.Close()
+		return true, nil
+	}
+	ok, err := tryCreate()
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		if info, serr := os.Stat(lockPath); serr == nil && time.Since(info.ModTime()) > staleAfter {
+			_ = os.Remove(lockPath)
+			ok, err = tryCreate()
+			if err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	if !ok {
+		return nil, false, nil
+	}
+	return func() { _ = os.Remove(lockPath) }, true, nil
 }
 
 func isValidSHA256(s string) bool {
@@ -156,6 +255,31 @@ func isValidSHA256(s string) bool {
 	}
 	_, err := hex.DecodeString(s)
 	return err == nil
+}
+
+func stageGlobPattern(exe string) string {
+	dir := filepath.Dir(exe)
+	base := filepath.Base(exe)
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	return filepath.Join(dir, stem+".new-*"+ext)
+}
+
+func cleanStaleStageFiles(exe string, maxAge time.Duration) {
+	matches, err := filepath.Glob(stageGlobPattern(exe))
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, m := range matches {
+		info, err := os.Stat(m)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(m)
+		}
+	}
 }
 
 func createStageFile(exe string) (string, error) {
@@ -176,8 +300,12 @@ func createStageFile(exe string) (string, error) {
 	return name, nil
 }
 
-func download(cli *http.Client, urlStr, dest string) error {
-	resp, err := cli.Get(urlStr)
+func download(ctx context.Context, cli *http.Client, urlStr, dest string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
+	if err != nil {
+		return fmt.Errorf("download request: %w", err)
+	}
+	resp, err := cli.Do(req)
 	if err != nil {
 		return fmt.Errorf("downloading: %w", err)
 	}
@@ -204,9 +332,9 @@ func download(cli *http.Client, urlStr, dest string) error {
 }
 
 // verifyStagedBinary runs the downloaded executable with --version and confirms
-// it starts cleanly and reports a gospel-mcp version before it replaces exe.
-func verifyStagedBinary(stage string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+// it starts cleanly and reports the exact version advertised by the server.
+func verifyStagedBinary(parent context.Context, stage, wantVersion string) error {
+	ctx, cancel := context.WithTimeout(parent, startCheckTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, stage, "--version")
 	cmd.Env = append(envWithout(os.Environ(), updatedFromEnv, "GOSPEL_AUTO_UPDATE"),
@@ -221,8 +349,12 @@ func verifyStagedBinary(stage string) error {
 	}
 	line := strings.TrimSpace(out.String())
 	ver, ok := strings.CutPrefix(line, "gospel-mcp ")
-	if !ok || strings.TrimSpace(ver) == "" {
+	ver = strings.TrimSpace(ver)
+	if !ok || ver == "" {
 		return fmt.Errorf("unexpected --version output %q", line)
+	}
+	if wantVersion != "" && ver != wantVersion {
+		return fmt.Errorf("version mismatch (server=%q binary=%q)", wantVersion, ver)
 	}
 	return nil
 }

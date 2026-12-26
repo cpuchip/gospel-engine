@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/cpuchip/gospel-engine/internal/config"
 )
@@ -85,7 +86,8 @@ func TestHandleVersionIncludesSHA256OfServedFiles(t *testing.T) {
 
 	// Updating a file on disk must reflect its new checksum on the next call.
 	updated := []byte("fake-linux-binary-v2-longer")
-	if err := os.WriteFile(filepath.Join(dir, "gospel-mcp-linux-amd64"), updated, 0o644); err != nil {
+	p := filepath.Join(dir, "gospel-mcp-linux-amd64")
+	if err := os.WriteFile(p, updated, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	wantUpdated := sha256.Sum256(updated)
@@ -97,5 +99,29 @@ func TestHandleVersionIncludesSHA256OfServedFiles(t *testing.T) {
 	_ = json.Unmarshal(rec2.Body.Bytes(), &got2)
 	if got2.SHA256["gospel-mcp-linux-amd64"] != hex.EncodeToString(wantUpdated[:]) {
 		t.Errorf("stale sha256 after file change: got %q", got2.SHA256["gospel-mcp-linux-amd64"])
+	}
+
+	// Updating a file to the EXACT SAME SIZE with a newer mtime must also
+	// invalidate the cache (not rely on size alone).
+	sameSize := []byte("FAKE-LINUX-BINARY-V2-LONGER")
+	if len(sameSize) != len(updated) {
+		t.Fatalf("test setup: lengths differ")
+	}
+	if err := os.WriteFile(p, sameSize, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(p, future, future); err != nil {
+		t.Fatal(err)
+	}
+	wantSameSize := sha256.Sum256(sameSize)
+	rec3 := httptest.NewRecorder()
+	r.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/version", nil))
+	var got3 struct {
+		SHA256 map[string]string `json:"sha256"`
+	}
+	_ = json.Unmarshal(rec3.Body.Bytes(), &got3)
+	if got3.SHA256["gospel-mcp-linux-amd64"] != hex.EncodeToString(wantSameSize[:]) {
+		t.Errorf("stale sha256 after same-size rewrite: got %q, want %q", got3.SHA256["gospel-mcp-linux-amd64"], hex.EncodeToString(wantSameSize[:]))
 	}
 }

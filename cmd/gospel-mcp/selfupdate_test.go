@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -390,23 +391,74 @@ func TestSelfUpdateVerification(t *testing.T) {
 		assertNoStageLeftovers(t, work)
 	})
 
-	t.Run("differing_versions_one_download_no_loop", func(t *testing.T) {
-		var versionHits, dlHits atomic.Int32
+	t.Run("mismatched_binary_version_refuses_swap_across_starts", func(t *testing.T) {
+		// Server advertises 2.0.0, but serves a binary whose baked-in version
+		// is "dev" (e.g., VERSION set on server only). Must refuse before swap
+		// on every start, leaving exe and .prev untouched.
+		devSrc := buildMCPBinary(t, buildDir, "dev-"+binName, "dev")
+		devBytes, err := os.ReadFile(devSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		devSum := sha256Hex(devBytes)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/api/version":
-				if versionHits.Add(1) > 3 {
-					http.Error(w, "update loop detected", http.StatusTooManyRequests)
-					return
-				}
-				// Server says 9.9.9, but served binary has baked-in version 2.0.0.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"version": "2.0.0", "api": "v1", "binaries": []string{binName},
+					"sha256": map[string]string{binName: devSum},
+				})
+			case "/download/" + binName:
+				_, _ = w.Write(devBytes)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		work := t.TempDir()
+		exe := filepath.Join(work, binName)
+		orig := copyFile(t, oldSrc, exe)
+
+		for start := 1; start <= 2; start++ {
+			gotVer, stderr, err := runInitialize(t, exe, srv.URL)
+			if err != nil {
+				t.Fatalf("start %d failed: %v\nstderr: %s", start, err, stderr)
+			}
+			if gotVer != "1.0.0" {
+				t.Errorf("start %d: got version %q, want 1.0.0 (swapped mismatched version!)", start, gotVer)
+			}
+			after, _ := os.ReadFile(exe)
+			if !bytes.Equal(orig, after) {
+				t.Errorf("start %d: exe modified despite version mismatch", start)
+			}
+			if _, err := os.Stat(exe + ".prev"); err == nil {
+				t.Errorf("start %d: .prev created despite version mismatch", start)
+			}
+			assertNoStageLeftovers(t, work)
+		}
+	})
+
+	t.Run("same_sha_on_disk_skips_download", func(t *testing.T) {
+		// Even if server version differs from currentVersion, if the binary on
+		// disk ALREADY has the exact sha256 advertised by the server, skip the
+		// download completely (0 downloads, no swap).
+		var dlHits atomic.Int32
+		oldBytes, err := os.ReadFile(oldSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldSum := sha256Hex(oldBytes)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/version":
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"version": "9.9.9", "api": "v1", "binaries": []string{binName},
-					"sha256": map[string]string{binName: newSum},
+					"sha256": map[string]string{binName: oldSum},
 				})
 			case "/download/" + binName:
 				dlHits.Add(1)
-				_, _ = w.Write(newBytes)
+				_, _ = w.Write(oldBytes)
 			default:
 				http.NotFound(w, r)
 			}
@@ -417,16 +469,100 @@ func TestSelfUpdateVerification(t *testing.T) {
 		exe := filepath.Join(work, binName)
 		copyFile(t, oldSrc, exe)
 
+		for start := 1; start <= 2; start++ {
+			gotVer, stderr, err := runInitialize(t, exe, srv.URL)
+			if err != nil {
+				t.Fatalf("start %d failed: %v\nstderr: %s", start, err, stderr)
+			}
+			if gotVer != "1.0.0" {
+				t.Errorf("start %d: got version %q, want 1.0.0", start, gotVer)
+			}
+		}
+		if dlHits.Load() != 0 {
+			t.Errorf("expected 0 downloads when exe sha256 already matches server, got %d", dlHits.Load())
+		}
+	})
+
+	t.Run("hanging_version_endpoint_times_out_quickly", func(t *testing.T) {
+		block := make(chan struct{})
+		defer close(block)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-block:
+			case <-r.Context().Done():
+			}
+		}))
+		defer srv.Close()
+
+		work := t.TempDir()
+		exe := filepath.Join(work, binName)
+		copyFile(t, oldSrc, exe)
+
+		started := time.Now()
 		gotVer, stderr, err := runInitialize(t, exe, srv.URL)
+		elapsed := time.Since(started)
 		if err != nil {
-			t.Fatalf("run failed: %v\nstderr: %s", err, stderr)
+			t.Fatalf("run failed after %s: %v\nstderr: %s", elapsed, err, stderr)
 		}
-		if gotVer != "2.0.0" {
-			t.Errorf("got version %q, want 2.0.0\nstderr: %s", gotVer, stderr)
+		if gotVer != "1.0.0" {
+			t.Errorf("got version %q, want 1.0.0", gotVer)
 		}
-		if dlHits.Load() != 1 || versionHits.Load() != 1 {
-			t.Errorf("expected exactly 1 version check and 1 download (no loop), got version=%d dl=%d", versionHits.Load(), dlHits.Load())
+		if elapsed > 8*time.Second {
+			t.Errorf("hanging /api/version blocked startup for %s, want <= 8s", elapsed)
 		}
+	})
+
+	t.Run("concurrent_starts_keep_original_prev", func(t *testing.T) {
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binDir, binName), newBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		apiSrv := &api.Server{
+			Cfg: &config.Config{
+				Version:         "2.0.0",
+				MCPBinariesPath: binDir,
+			},
+		}
+		httpSrv := httptest.NewServer(apiSrv.Router())
+		defer httpSrv.Close()
+
+		work := t.TempDir()
+		exe := filepath.Join(work, binName)
+		orig := copyFile(t, oldSrc, exe)
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 3)
+		for range 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ver, stderr, err := runInitialize(t, exe, httpSrv.URL)
+				if err != nil {
+					errs <- fmt.Errorf("run err: %v (%s)", err, stderr)
+					return
+				}
+				if ver != "1.0.0" && ver != "2.0.0" {
+					errs <- fmt.Errorf("unexpected version %q", ver)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Error(err)
+		}
+		after, _ := os.ReadFile(exe)
+		if !bytes.Equal(after, newBytes) {
+			t.Errorf("exe on disk was not updated to 2.0.0")
+		}
+		prev, err := os.ReadFile(exe + ".prev")
+		if err != nil || !bytes.Equal(prev, orig) {
+			t.Errorf("exe.prev was overwritten (does not match original 1.0.0, err=%v)", err)
+		}
+		if _, err := os.Stat(exe + ".update.lock"); err == nil {
+			t.Errorf("leftover .update.lock file")
+		}
+		assertNoStageLeftovers(t, work)
 	})
 
 	t.Run("good_update_via_real_api_server", func(t *testing.T) {
