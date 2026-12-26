@@ -4,8 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Search · gospel-engine</title>
-<link rel="stylesheet" href="/search/app.css">
-{{if .SignedIn}}<script defer src="/search/app.js"></script>{{end}}
+<link rel="stylesheet" href="/search/app.css?v={{.CSSVer}}">
+{{if .SignedIn}}<script defer src="/search/app.js?v={{.JSVer}}"></script>{{end}}
 </head>
 <body>
 <div class="shell">
@@ -64,9 +64,9 @@
 
         <div class="mode-row">
           <div class="seg" role="group" aria-label="Search mode">
-            <button type="button" class="seg-btn active" data-mode="hybrid">Hybrid</button>
-            <button type="button" class="seg-btn" data-mode="keyword">Keyword</button>
-            <button type="button" class="seg-btn" data-mode="semantic">Semantic</button>
+            <button type="button" class="seg-btn active" data-mode="hybrid" title="Hybrid: combines exact words and meaning">Best match</button>
+            <button type="button" class="seg-btn" data-mode="keyword" title="Keyword: matches the exact words you type">Exact words</button>
+            <button type="button" class="seg-btn" data-mode="semantic" title="Semantic: matches related ideas even with different words">By meaning</button>
           </div>
           <button type="button" id="toggle-filters" class="btn quiet sm" aria-expanded="false">Filters <span id="filter-badge" class="badge hidden">0</span></button>
         </div>
@@ -104,15 +104,17 @@
               <input id="s-speaker" type="text" placeholder="e.g. Bednar, Nelson">
             </label>
 
-            <label class="field" data-scope="talks">
-              <span>From year</span>
-              <input id="s-from-year" type="number" min="1" max="9999" inputmode="numeric" placeholder="1971">
-            </label>
+            <div class="year-pair" data-scope="talks">
+              <label class="field">
+                <span>From year</span>
+                <input id="s-from-year" type="number" min="1" max="9999" inputmode="numeric" placeholder="1971">
+              </label>
 
-            <label class="field" data-scope="talks">
-              <span>To year</span>
-              <input id="s-to-year" type="number" min="1" max="9999" inputmode="numeric" placeholder="2026">
-            </label>
+              <label class="field">
+                <span>To year</span>
+                <input id="s-to-year" type="number" min="1" max="9999" inputmode="numeric" placeholder="2026">
+              </label>
+            </div>
 
             <label class="field wide" data-scope="collections">
               <span>Collection (manuals, books, study aids)</span>
@@ -132,6 +134,7 @@
             </label>
           </div>
           <div class="filter-actions">
+            <label class="check small"><input id="s-show-scores" type="checkbox"> Show scores</label>
             <button type="button" id="clear-filters" class="btn quiet sm">Clear filters</button>
           </div>
         </div>
@@ -147,7 +150,7 @@
         </div>
         <div class="check-row">
           <label class="check"><input id="r-xrefs" type="checkbox"> Cross-references</label>
-          <label class="check"><input id="r-strongs" type="checkbox"> Strong's tagging (OT/NT)</label>
+          <label class="check"><input id="r-strongs" type="checkbox"> Greek and Hebrew words (OT/NT)</label>
           <label class="check hidden" id="r-clean-wrap"><input id="r-clean" type="checkbox" checked> Clean prose</label>
         </div>
       </form>
@@ -162,10 +165,10 @@
         </div>
         <div class="filter-grid compact">
           <label class="field">
-            <span>Hops</span>
+            <span>How far</span>
             <select id="rel-hops">
-              <option value="1">1 hop (direct links)</option>
-              <option value="2">2 hops</option>
+              <option value="1">1 step (direct links)</option>
+              <option value="2">2 steps</option>
             </select>
           </label>
           <label class="field">

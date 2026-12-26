@@ -222,14 +222,23 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, filterErr.Error(), http.StatusBadRequest)
 			return
 		}
-		http.Error(w, fmt.Sprintf("search failed: %v", err), http.StatusInternalServerError)
+		log.Printf("search failed (mode=%s): %v", mode, err)
+		if mode == search.ModeSemantic {
+			http.Error(w, "Search by meaning is not available right now. Try exact words instead.", http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, "Search failed. Try again in a moment.", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"query":   q,
 		"mode":    string(mode),
 		"results": results,
-	})
+	}
+	if mode == search.ModeHybrid && !s.Searcher.SemanticEnabled() {
+		resp["semantic_unavailable"] = true
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // ============================================================================

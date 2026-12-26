@@ -26,6 +26,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -129,7 +130,7 @@ func isSafeNextPath(p string) bool {
 }
 
 func (h *Handler) signNext(next string, exp int64) string {
-	enc := url.QueryEscape(next)
+	enc := base64.RawURLEncoding.EncodeToString([]byte(next))
 	m := hmac.New(sha256.New, []byte("engine-oauth-next:"+h.Cfg.ClientSecret))
 	fmt.Fprintf(m, "%s.%d", enc, exp)
 	return fmt.Sprintf("%s.%d.%s", enc, exp, hex.EncodeToString(m.Sum(nil)))
@@ -144,8 +145,12 @@ func (h *Handler) checkNext(cookieVal string) string {
 	if err != nil || h.now().Unix() >= exp {
 		return ""
 	}
-	next, err := url.QueryUnescape(parts[0])
-	if err != nil || !isSafeNextPath(next) {
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return ""
+	}
+	next := string(raw)
+	if !isSafeNextPath(next) {
 		return ""
 	}
 	if !hmac.Equal([]byte(h.signNext(next, exp)), []byte(cookieVal)) {
@@ -565,17 +570,29 @@ func (h *Handler) doJSON(req *http.Request, v any) error {
 }
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
-	s := h.checkPost(w, r)
+	if !h.Enabled() {
+		http.Error(w, "sign-in is not configured", http.StatusNotFound)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	_ = r.ParseForm()
+	dest := "/keys"
+	if next := r.PostFormValue("next"); isSafeNextPath(next) {
+		dest = next
+	}
+	s := h.currentSession(r.Context(), r)
 	if s == nil {
+		h.setCookie(w, "engine_session", "", -1)
+		http.Redirect(w, r, dest, http.StatusSeeOther)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.PostFormValue("csrf")), []byte(s.csrf)) != 1 {
+		http.Error(w, "the form expired; reload the page and try again", http.StatusForbidden)
 		return
 	}
 	if _, err := h.DB.Pool.Exec(r.Context(), `DELETE FROM sessions WHERE token_hash = $1`, s.hash); err != nil {
 		log.Printf("signin: logout: %v", err)
 	}
 	h.setCookie(w, "engine_session", "", -1)
-	dest := "/keys"
-	if next := r.PostFormValue("next"); isSafeNextPath(next) {
-		dest = next
-	}
 	http.Redirect(w, r, dest, http.StatusSeeOther)
 }

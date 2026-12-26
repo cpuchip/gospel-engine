@@ -82,10 +82,11 @@
     return qs ? "/search?" + qs : "/search";
   }
 
-  function appLink(params, label) {
+  function appLink(params, label, extraClass) {
     const href = appHref(params);
     return el("a", {
       href: href,
+      class: extraClass || null,
       text: label,
       onclick: function (ev) {
         if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
@@ -107,6 +108,12 @@
     book: "Book",
     study_aids: "Study Aid",
     study_aid: "Study Aid",
+  };
+
+  const MODE_DISPLAY = {
+    hybrid: "Best match (hybrid)",
+    keyword: "Exact words (keyword)",
+    semantic: "By meaning (semantic)",
   };
 
   const MONTHS = {
@@ -136,6 +143,7 @@
   const sToYear = document.getElementById("s-to-year");
   const sCollection = document.getElementById("s-collection");
   const sLimit = document.getElementById("s-limit");
+  const sShowScores = document.getElementById("s-show-scores");
   const modeBtns = Array.from(document.querySelectorAll(".seg-btn[data-mode]"));
   const toggleFiltersBtn = document.getElementById("toggle-filters");
   const filterDrawer = document.getElementById("filter-drawer");
@@ -176,6 +184,7 @@
   let activeRecord = null; // { type, id } when viewing a record in Reference tab
   let activeRelatedTarget = null; // { type, id } when exploring related for a non-verse record
   let reqSeq = 0;
+  let lastSearchData = null;
 
   // --- UI helpers ---
 
@@ -255,6 +264,68 @@
     toggleFiltersBtn.setAttribute("aria-expanded", open ? "true" : "false");
   }
 
+  function setSelectValue(sel, val) {
+    const v = val || "";
+    if (v && !Array.from(sel.options).some((o) => o.value === v)) {
+      sel.appendChild(el("option", { value: v, text: v }));
+    }
+    sel.value = v;
+  }
+
+  // --- Empty starter hints ---
+
+  function renderStarter(tabName) {
+    clearNode(resultsEl);
+    setStatus("");
+    let prompt = "";
+    let examples = [];
+    if (tabName === "search") {
+      prompt = "Search scriptures, conference talks, manuals, books, and study aids. Try an example:";
+      examples = [
+        { label: "faith and humility", params: { q: "faith and humility" } },
+        { label: "grace in Book of Mormon", params: { q: "grace", volume: "bofm" } },
+        { label: "talks by Bednar (2020-2026)", params: { q: "covenant", speaker: "Bednar", from_year: "2020", to_year: "2026" } },
+        { label: "exact words: still small voice", params: { q: "still small voice", mode: "keyword" } },
+      ];
+    } else if (tabName === "reference") {
+      prompt = "Look up a verse, a verse range, or a full chapter, with optional cross-references and Greek/Hebrew words:";
+      examples = [
+        { label: "1 Nephi 3:7", params: { tab: "reference", ref: "1 Nephi 3:7", cross_refs: "1" } },
+        { label: "John 3:16 (with Greek words)", params: { tab: "reference", ref: "John 3:16", cross_refs: "1", strongs: "1" } },
+        { label: "D&C 93:24-30", params: { tab: "reference", ref: "D&C 93:24-30" } },
+      ];
+    } else if (tabName === "related") {
+      prompt = "Explore passages linked through scripture footnotes, study aids, and conference talk citations:";
+      examples = [
+        { label: "Ether 12:27 (1 step)", params: { tab: "related", ref: "Ether 12:27" } },
+        { label: "Ether 12:27 (2 steps)", params: { tab: "related", ref: "Ether 12:27", hops: "2" } },
+      ];
+    } else if (tabName === "citations") {
+      prompt = "See which general conference talks and discourses cited a verse (via the BYU Scripture Citation Index):";
+      examples = [
+        { label: "Ether 12:27", params: { tab: "citations", ref: "Ether 12:27" } },
+        { label: "John 3:16", params: { tab: "citations", ref: "John 3:16" } },
+      ];
+    } else if (tabName === "strongs") {
+      prompt = "Look up Greek and Hebrew words in Strong's concordance by number, English word, or KJV verse:";
+      examples = [
+        { label: "G26 (agape)", params: { tab: "strongs", smode: "define", q: "G26" } },
+        { label: "Word: love", params: { tab: "strongs", smode: "search", q: "love" } },
+        { label: "KJV verse: John 3:16", params: { tab: "strongs", smode: "verse", q: "John 3:16" } },
+      ];
+    }
+    const chips = el("div", { class: "starter-examples" });
+    for (const ex of examples) {
+      chips.appendChild(appLink(ex.params, ex.label, "example-chip"));
+    }
+    resultsEl.appendChild(
+      el("div", { class: "panel muted" }, [
+        el("div", { text: prompt }),
+        chips,
+      ])
+    );
+  }
+
   // --- API helper ---
 
   async function apiGet(path, params) {
@@ -287,8 +358,8 @@
     if (resp.status === 429) {
       const retry = resp.headers.get("Retry-After");
       const msg = retry
-        ? "Rate limit reached. Wait " + retry + " seconds and try again."
-        : "Rate limit reached. Wait a moment and try again.";
+        ? "Too many searches in a short time. Wait " + retry + " seconds and try again."
+        : "Too many searches in a short time. Wait a moment and try again.";
       throw { kind: "rate", message: msg };
     }
     if (!resp.ok) {
@@ -320,13 +391,14 @@
     showError((err && err.message) || "Something went wrong.");
   }
 
-  // --- Filter catalog ---
+  // --- Filter catalog (non-blocking: preserves any user selection or URL value) ---
 
   function populateBooks(volumeSlug) {
     const prev = sBook.value;
     clearNode(sBook);
     sBook.appendChild(el("option", { value: "", text: "Any book" }));
     if (!filterCatalog || !filterCatalog.scriptures || !Array.isArray(filterCatalog.scriptures.volumes)) {
+      if (prev) setSelectValue(sBook, prev);
       return;
     }
     let kept = false;
@@ -351,11 +423,20 @@
         sBook.appendChild(grp);
       }
     }
-    sBook.value = kept ? prev : "";
+    if (kept) {
+      sBook.value = prev;
+    } else if (prev && !volumeSlug) {
+      setSelectValue(sBook, prev);
+    } else {
+      sBook.value = "";
+    }
   }
 
   function populateCatalog(cat) {
     filterCatalog = cat;
+    const prevVol = sVolume.value;
+    const prevColl = sCollection.value;
+
     clearNode(sVolume);
     sVolume.appendChild(el("option", { value: "", text: "Any volume" }));
     if (cat && cat.scriptures && Array.isArray(cat.scriptures.volumes)) {
@@ -363,6 +444,7 @@
         sVolume.appendChild(el("option", { value: v.slug, text: v.name }));
       }
     }
+    setSelectValue(sVolume, prevVol);
     populateBooks(sVolume.value);
 
     clearNode(sCollection);
@@ -384,6 +466,7 @@
         sCollection.appendChild(grp);
       }
     }
+    setSelectValue(sCollection, prevColl);
 
     if (cat && cat.talks) {
       if (cat.talks.min_year) sFromYear.placeholder = String(cat.talks.min_year);
@@ -413,14 +496,45 @@
   }
 
   function renderSearchResults(data) {
+    lastSearchData = data;
     clearNode(resultsEl);
     const items = Array.isArray(data.results) ? data.results : [];
-    setStatus(items.length + (items.length === 1 ? " result" : " results") + " (" + (data.mode || searchMode) + ")");
+    const modeKey = data.mode || searchMode;
+    const modeLabel = MODE_DISPLAY[modeKey] || modeKey;
+    setStatus(items.length + (items.length === 1 ? " result" : " results") + " \u00b7 " + modeLabel);
+
+    if (data.semantic_unavailable) {
+      resultsEl.appendChild(
+        el("div", {
+          class: "panel small muted",
+          text: "Showing exact-word matches (search by meaning is not available right now).",
+        })
+      );
+    }
+
     if (items.length === 0) {
-      resultsEl.appendChild(el("div", { class: "panel muted", text: "No matching passages found. Try broadening your query or clearing a filter." }));
+      const emptyKids = [
+        el("div", { text: "No passages matched that search. Try fewer words, switch to By meaning, or try an example like \"faith and humility\"." }),
+      ];
+      if (countActiveFilters() > 0) {
+        const actions = el("div", { class: "starter-examples" }, [
+          el("button", {
+            type: "button",
+            class: "btn quiet sm",
+            text: "Clear filters and try again",
+            onclick: function () {
+              clearFiltersBtn.click();
+              runSearch(true);
+            },
+          }),
+        ]);
+        emptyKids.push(actions);
+      }
+      resultsEl.appendChild(el("div", { class: "panel muted" }, emptyKids));
       return;
     }
 
+    const showScores = Boolean(sShowScores && sShowScores.checked);
     for (const r of items) {
       const badge = SOURCE_LABELS[r.source_type] || r.source_type || "Result";
       const heading = r.reference || r.title || (badge + " #" + r.source_id);
@@ -430,7 +544,9 @@
       const dt = formatDate(r.year, r.month);
       if (dt) metaParts.push(dt);
       if (r.aid_type) metaParts.push(String(r.aid_type).toUpperCase());
-      if (typeof r.score === "number" && r.score > 0) metaParts.push("score " + r.score.toFixed(3));
+      if (showScores && typeof r.score === "number" && r.score > 0) {
+        metaParts.push("score " + r.score.toFixed(3));
+      }
 
       const links = [];
       const srcLink = extLink(r.web_url, "Open on ChurchofJesusChrist.org \u2197");
@@ -501,7 +617,7 @@
         links.push(appLink({ tab: "related", ref: v.reference }, "Related"));
         links.push(appLink({ tab: "citations", ref: v.reference }, "Who cited it"));
         if (v.volume === "ot" || v.volume === "nt") {
-          links.push(appLink({ tab: "strongs", smode: "verse", q: v.reference }, "Strong's"));
+          links.push(appLink({ tab: "strongs", smode: "verse", q: v.reference }, "Greek & Hebrew"));
         }
 
         const verseWords = data.strongs && data.strongs[String(v.verse)];
@@ -583,7 +699,7 @@
     const dt = formatDate(data.year, data.month);
     if (dt) metaParts.push(dt);
     if (data.collection) metaParts.push(data.collection);
-    if (data.section) metaParts.push(data.section);
+    if (data.section) metaParts.push("section " + data.section);
     if (data.aid_type) metaParts.push(String(data.aid_type).toUpperCase());
     if (data.format === "clean") metaParts.push("clean prose");
 
@@ -593,8 +709,8 @@
     if (data.source_type === "talks" || data.source_type === "manuals" || data.source_type === "study_aids") {
       links.push(appLink({ tab: "related", type: data.source_type, id: data.id }, "Related"));
     }
-    if (!web && data.file_path) {
-      links.push(el("span", { class: "muted small", text: "Library source: " + data.file_path }));
+    if (!web) {
+      links.push(el("span", { class: "muted small", text: "Included in this library" }));
     }
 
     setStatus(badge + ": " + title);
@@ -613,24 +729,36 @@
 
   function formatVia(via) {
     if (!via) return "";
-    let s = "via " + (via.edge || "link");
-    if (via.direction) s += " (" + via.direction + ")";
+    const edge = via.edge || "";
+    const dir = via.direction || "";
+    let phrase = "";
+    if (edge === "footnote") {
+      phrase = dir === "in" ? "links here in a footnote" : "from its footnote";
+    } else if (edge === "talk_cite") {
+      phrase = dir === "in" ? "cites this passage" : "cited in this talk";
+    } else if (edge === "manual_cite") {
+      phrase = dir === "in" ? "cites this passage" : "cited in this manual";
+    } else if (edge === "aid_link" || edge === "tg" || edge === "bd" || edge === "gs" || edge === "jst") {
+      phrase = "listed in study aid";
+    } else {
+      phrase = edge ? "linked by " + edge.replace(/_/g, " ") : "linked";
+    }
     if (via.through) {
       const t = via.through;
       const name = t.reference || t.title || t.key;
-      if (name) s += " through " + name;
+      if (name) phrase += " via " + name;
     }
-    return s;
+    return phrase;
   }
 
   function renderRelatedResults(data) {
     clearNode(resultsEl);
     const items = Array.isArray(data.results) ? data.results : [];
     const hops = data.hops || 1;
-    setStatus(items.length + " related " + (items.length === 1 ? "passage" : "passages") + " (" + hops + (hops === 1 ? " hop" : " hops") + ")");
+    setStatus(items.length + " related " + (items.length === 1 ? "passage" : "passages") + " (" + hops + (hops === 1 ? " step" : " steps") + ")");
 
     if (items.length === 0) {
-      resultsEl.appendChild(el("div", { class: "panel muted", text: "No linked passages found for those filters." }));
+      resultsEl.appendChild(el("div", { class: "panel muted", text: "No linked passages found for those settings. Try 2 steps or include more kinds." }));
       return;
     }
 
@@ -639,7 +767,7 @@
       const heading = r.reference || r.title || r.key;
 
       const metaParts = [];
-      if (r.hops) metaParts.push(r.hops + (r.hops === 1 ? " hop" : " hops"));
+      if (r.hops) metaParts.push(r.hops + (r.hops === 1 ? " step" : " steps"));
       if (r.links) metaParts.push(r.links + (r.links === 1 ? " link" : " links"));
       if (r.speaker) metaParts.push(r.speaker);
       const dt = formatDate(r.year, r.month);
@@ -691,7 +819,7 @@
     setStatus(summary);
 
     if (items.length === 0) {
-      resultsEl.appendChild(el("div", { class: "panel muted", text: "No citations found for " + (data.reference || "that reference") + "." }));
+      resultsEl.appendChild(el("div", { class: "panel muted", text: "No citations found for " + (data.reference || "that reference") + ". Try a well-known verse like Ether 12:27 or John 3:16." }));
     } else {
       for (const c of items) {
         const links = [];
@@ -761,7 +889,7 @@
     setStatus(items.length + " Strong's " + (items.length === 1 ? "entry" : "entries") + ' for "' + (data.word || "") + '"');
 
     if (items.length === 0) {
-      resultsEl.appendChild(el("div", { class: "panel muted", text: "No matching Strong's entries found." }));
+      resultsEl.appendChild(el("div", { class: "panel muted", text: "No matching Strong's entries found. Try a simple English word like love, grace, or light." }));
     } else {
       for (const h of items) {
         const lang = h.lang === "hebrew" ? "Hebrew" : h.lang === "greek" ? "Greek" : h.lang || "";
@@ -788,7 +916,7 @@
   function renderStrongsVerse(data) {
     clearNode(resultsEl);
     const verses = Array.isArray(data.verses) ? data.verses : [];
-    setStatus("Strong's tagging for " + verses.length + (verses.length === 1 ? " KJV verse" : " KJV verses"));
+    setStatus("Greek and Hebrew words for " + verses.length + (verses.length === 1 ? " KJV verse" : " KJV verses"));
 
     for (const v of verses) {
       const links = [];
@@ -828,6 +956,7 @@
     if (sToYear.value.trim()) params.to_year = sToYear.value.trim();
     if (sCollection.value) params.collection = sCollection.value;
     if (sLimit.value && sLimit.value !== "20") params.limit = sLimit.value;
+    if (sShowScores && sShowScores.checked) params.scores = "1";
 
     if (pushURL) history.pushState(null, "", appHref(params));
 
@@ -835,7 +964,19 @@
     clearError();
     setStatus("Searching\u2026");
     try {
-      const data = await apiGet("/search/api/search", Object.assign({ mode: searchMode, limit: sLimit.value || "20" }, params));
+      const apiParams = {
+        q: q,
+        mode: searchMode,
+        limit: sLimit.value || "20",
+      };
+      if (sSource.value) apiParams.sources = sSource.value;
+      if (sVolume.value) apiParams.volume = sVolume.value;
+      if (sBook.value) apiParams.book = sBook.value;
+      if (sSpeaker.value.trim()) apiParams.speaker = sSpeaker.value.trim();
+      if (sFromYear.value.trim()) apiParams.from_year = sFromYear.value.trim();
+      if (sToYear.value.trim()) apiParams.to_year = sToYear.value.trim();
+      if (sCollection.value) apiParams.collection = sCollection.value;
+      const data = await apiGet("/search/api/search", apiParams);
       if (mySeq !== reqSeq) return;
       renderSearchResults(data);
     } catch (err) {
@@ -849,8 +990,12 @@
     clearError();
 
     if (activeRecord) {
-      const urlParams = { tab: "reference", type: activeRecord.type, id: activeRecord.id };
-      if (rClean.checked) urlParams.clean = "1";
+      const urlParams = {
+        tab: "reference",
+        type: activeRecord.type,
+        id: activeRecord.id,
+        clean: rClean.checked ? "1" : "0",
+      };
       if (pushURL) history.pushState(null, "", appHref(urlParams));
 
       setStatus("Loading text\u2026");
@@ -992,15 +1137,11 @@
 
   // --- URL restoration & navigation ---
 
-  function setSelectValue(sel, val) {
-    const v = val || "";
-    if (v && !Array.from(sel.options).some((o) => o.value === v)) {
-      sel.appendChild(el("option", { value: v, text: v }));
-    }
-    sel.value = v;
-  }
-
   function applyURL(searchStr) {
+    // Cancel any in-flight request from a previous tab or query.
+    ++reqSeq;
+    lastSearchData = null;
+
     const sp = new URLSearchParams(searchStr || "");
     const tab = sp.get("tab") || "search";
     setActiveTab(tab);
@@ -1024,10 +1165,13 @@
       sToYear.value = sp.get("to_year") || "";
       setSelectValue(sCollection, sp.get("collection") || "");
       setSelectValue(sLimit, sp.get("limit") || "20");
+      if (sShowScores) sShowScores.checked = sp.get("scores") === "1";
       updateFilterBadge();
       if (countActiveFilters() > 0) setFiltersOpen(true);
       if (sQuery.value.trim()) {
         runSearch(false);
+      } else {
+        renderStarter("search");
       }
       return;
     }
@@ -1047,6 +1191,8 @@
         rStrongs.checked = sp.get("strongs") === "1" || sp.get("strongs") === "true";
         if (rRef.value.trim()) {
           runReference(false);
+        } else {
+          renderStarter("reference");
         }
       }
       return;
@@ -1070,6 +1216,8 @@
       } else if (typ && id) {
         activeRelatedTarget = { type: typ, id: id };
         runRelated(false);
+      } else {
+        renderStarter("related");
       }
       return;
     }
@@ -1079,6 +1227,8 @@
       cLimit.value = sp.get("limit") || "";
       if (cRef.value.trim()) {
         runCitations(false);
+      } else {
+        renderStarter("citations");
       }
       return;
     }
@@ -1088,6 +1238,8 @@
       stInput.value = sp.get("q") || sp.get("number") || sp.get("word") || sp.get("ref") || "";
       if (stInput.value.trim()) {
         runStrongs(false);
+      } else {
+        renderStarter("strongs");
       }
     }
   }
@@ -1105,15 +1257,17 @@
     btn.addEventListener("click", function () {
       const target = btn.dataset.tab;
       if (target === activeTab) return;
+      ++reqSeq;
+      lastSearchData = null;
       setActiveTab(target);
       clearError();
       setStatus("");
-      clearNode(resultsEl);
       if (target === "search") {
         history.pushState(null, "", "/search");
       } else {
         history.pushState(null, "", appHref({ tab: target }));
       }
+      renderStarter(target);
     });
   }
 
@@ -1145,6 +1299,14 @@
     field.addEventListener("input", updateFilterBadge);
   }
 
+  if (sShowScores) {
+    sShowScores.addEventListener("change", function () {
+      if (activeTab === "search" && lastSearchData) {
+        renderSearchResults(lastSearchData);
+      }
+    });
+  }
+
   clearFiltersBtn.addEventListener("click", function () {
     sSource.value = "";
     sVolume.value = "";
@@ -1155,6 +1317,7 @@
     sToYear.value = "";
     sCollection.value = "";
     sLimit.value = "20";
+    if (sShowScores) sShowScores.checked = false;
     updateFilterBadge();
   });
 
@@ -1202,7 +1365,7 @@
     setFiltersOpen(true);
   }
 
-  loadFilters().then(function () {
-    applyURL(window.location.search);
-  });
+  // Restore URL state immediately so typing is never wiped while filters load.
+  applyURL(window.location.search);
+  loadFilters();
 })();

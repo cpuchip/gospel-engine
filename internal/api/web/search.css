@@ -183,6 +183,8 @@ input[type="search"],
 input[type="number"],
 select {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   min-height: 44px;
   background: var(--code-bg);
   color: var(--text);
@@ -191,6 +193,9 @@ select {
   padding: 0.5rem 0.7rem;
   font: inherit;
   font-size: 1rem;
+}
+select {
+  text-overflow: ellipsis;
 }
 
 input:focus, select:focus, button:focus-visible, a:focus-visible {
@@ -271,14 +276,25 @@ input:focus, select:focus, button:focus-visible, a:focus-visible {
   gap: 0.25rem;
   font-size: 0.86rem;
   color: var(--muted);
+  min-width: 0;
 }
 .field.wide {
   grid-column: span 2;
 }
+.year-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.65rem;
+  grid-column: span 2;
+  min-width: 0;
+}
 
 .filter-actions {
   display: flex;
-  justify-content: flex-end;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
   margin-top: 0.5rem;
 }
 
@@ -348,18 +364,20 @@ input:focus, select:focus, button:focus-visible, a:focus-visible {
   font-weight: 600;
   font-size: 1.02rem;
   color: var(--text);
+  overflow-wrap: anywhere;
 }
 
 .card-meta {
   font-size: 0.86rem;
   color: var(--muted);
   margin-bottom: 0.4rem;
+  overflow-wrap: anywhere;
 }
 
 .card-body {
   margin: 0.35rem 0 0.55rem;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .card-links {
@@ -369,6 +387,29 @@ input:focus, select:focus, button:focus-visible, a:focus-visible {
   font-size: 0.88rem;
   padding-top: 0.35rem;
   border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.starter-examples {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 0.65rem;
+}
+.example-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0.25rem 0.7rem;
+  border-radius: 999px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  color: var(--accent);
+  font-size: 0.88rem;
+}
+.example-chip:hover {
+  border-color: var(--accent);
+  text-decoration: none;
 }
 
 .link-btn {
@@ -383,7 +424,7 @@ input:focus, select:focus, button:focus-visible, a:focus-visible {
 
 .prose {
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
   background: var(--panel-alt);
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -409,6 +450,8 @@ input:focus, select:focus, button:focus-visible, a:focus-visible {
   border-radius: 6px;
   padding: 0.35rem 0.55rem;
   font-size: 0.84rem;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .word-chip .w-text { font-weight: 600; color: var(--text); }
 .word-chip .w-nums { display: flex; flex-wrap: wrap; gap: 0.3rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -422,7 +465,7 @@ input:focus, select:focus, button:focus-visible, a:focus-visible {
   font-size: 0.93rem;
 }
 .def-grid dt { color: var(--muted); font-weight: 500; }
-.def-grid dd { margin: 0; word-break: break-word; }
+.def-grid dd { margin: 0; overflow-wrap: anywhere; }
 
 .foot {
   margin-top: 2.5rem;
@@ -442,7 +485,7 @@ input:focus, select:focus, button:focus-visible, a:focus-visible {
   .tab { min-height: 40px; padding: 0.35rem 0.75rem; font-size: 0.88rem; }
   .query-row { flex-direction: column; }
   .query-row .btn { width: 100%; }
-  .field.wide { grid-column: span 1; }
+  .field.wide, .year-pair { grid-column: span 1; }
   .filters.collapsed { display: none; }
   .def-grid { grid-template-columns: 1fr; gap: 0.15rem; }
   .def-grid dt { margin-top: 0.4rem; }

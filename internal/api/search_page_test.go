@@ -71,6 +71,26 @@ func TestSearchPageSignedOutAndAssets(t *testing.T) {
 		t.Errorf("Cache-Control = %q, want no-store", cc)
 	}
 
+	if !strings.Contains(body, "/search/app.css?v=") {
+		t.Errorf("signed-out /search missing versioned app.css URL")
+	}
+	// Privacy page reflects search use and both five-minute cookies.
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/privacy", nil))
+	priv := rec.Body.String()
+	if !strings.Contains(priv, "search on this site") || !strings.Contains(priv, "two that last five minutes") {
+		t.Errorf("/privacy missing updated search/cookie disclosure")
+	}
+
+	// Unused /search/api/list is not mounted.
+	reqList := httptest.NewRequest(http.MethodGet, "/search/api/list", nil)
+	reqList.Header.Set("X-Requested-With", "gospel-search")
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, reqList)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("/search/api/list status %d, want 404", rec.Code)
+	}
+
 	// 3. Signed-out /search/api/* must answer 401.
 	for _, path := range []string{
 		"/search/api/filters",
@@ -269,8 +289,8 @@ func TestSearchPageEndToEndAgainstPostgres(t *testing.T) {
 		},
 	}
 
-	// Sign in from /search?q=loved&mode=keyword and confirm callback returns there.
-	wantDest := "/search?q=loved&mode=keyword"
+	// Sign in from /search?speaker=Russell+M.+Nelson (with dots!) and confirm callback returns there.
+	wantDest := "/search?speaker=Russell+M.+Nelson"
 	resp, err := client.Get(site.URL + "/auth/google/login?next=" + url.QueryEscape(wantDest))
 	if err != nil {
 		t.Fatal(err)
@@ -291,8 +311,8 @@ func TestSearchPageEndToEndAgainstPostgres(t *testing.T) {
 	if gotPath := resp.Request.URL.Path + "?" + resp.Request.URL.RawQuery; gotPath != wantDest {
 		t.Errorf("post-login URL = %q, want %q", gotPath, wantDest)
 	}
-	if !strings.Contains(page, "reader@example.org") || !strings.Contains(page, "/search/app.js") {
-		t.Errorf("signed-in /search missing email or app.js")
+	if !strings.Contains(page, "reader@example.org") || !strings.Contains(page, "/search/app.js?v=") {
+		t.Errorf("signed-in /search missing email or versioned app.js")
 	}
 	if strings.Contains(page, rawKey) || strings.Contains(page, db.TokenPrefix) {
 		t.Errorf("signed-in /search leaked API key material")
@@ -389,6 +409,42 @@ func TestSearchPageEndToEndAgainstPostgres(t *testing.T) {
 		t.Errorf("strongs verse web_url = %q", webURL)
 	}
 
+	// When the embedding server goes down mid-run, semantic search must NOT leak
+	// its internal URL/port on either /search/api/search or /api/search, and
+	// hybrid search flags semantic_unavailable while still returning keyword hits.
+	embURL := embSrv.URL
+	embSrv.Close()
+	reqSem, _ := http.NewRequest(http.MethodGet, site.URL+"/search/api/search?q=loved&mode=semantic", nil)
+	reqSem.Header.Set("X-Requested-With", "gospel-search")
+	respSem, err := client.Do(reqSem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	semBodyBytes, _ := io.ReadAll(respSem.Body)
+	respSem.Body.Close()
+	semBody := string(semBodyBytes)
+	if respSem.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("semantic with dead embedder: status %d, want 503 (body=%q)", respSem.StatusCode, semBody)
+	}
+	if strings.Contains(semBody, "127.0.0.1") || strings.Contains(semBody, embURL) || strings.Contains(semBody, "dial tcp") {
+		t.Errorf("/search/api/search leaked internal embedder address: %q", semBody)
+	}
+	reqKeySem, _ := http.NewRequest(http.MethodGet, site.URL+"/api/search?q=loved&mode=semantic", nil)
+	reqKeySem.Header.Set("Authorization", "Bearer "+rawKey)
+	respKeySem, err := http.DefaultClient.Do(reqKeySem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keySemBytes, _ := io.ReadAll(respKeySem.Body)
+	respKeySem.Body.Close()
+	if strings.Contains(string(keySemBytes), "127.0.0.1") || strings.Contains(string(keySemBytes), "dial tcp") {
+		t.Errorf("/api/search leaked internal embedder address: %q", string(keySemBytes))
+	}
+	code, hybData, _ := apiCall("/search/api/search?q=loved&mode=hybrid")
+	if code != 200 || hybData["semantic_unavailable"] != true {
+		t.Errorf("hybrid with dead embedder: code=%d semantic_unavailable=%v", code, hybData["semantic_unavailable"])
+	}
+
 	// Per-person rate limit uses -userID (disjoint from api_tokens.id).
 	var userID int64
 	if err := d.Pool.QueryRow(ctx, `SELECT id FROM users WHERE google_sub = 'sub-search-user'`).Scan(&userID); err != nil {
@@ -418,12 +474,36 @@ func TestSearchPageEndToEndAgainstPostgres(t *testing.T) {
 		}
 	}
 
-	// Sign out with next=/search clears session and returns to signed-out /search.
+	// Sign out with unsafe next must NEVER leave the site (falls back to /keys).
 	csrfMatch := regexp.MustCompile(`name="csrf" value="([0-9a-f]{32})"`).FindStringSubmatch(page)
 	if csrfMatch == nil {
 		t.Fatalf("no csrf token found on /search")
 	}
-	resp, err = client.PostForm(site.URL+"/auth/logout", url.Values{"csrf": {csrfMatch[1]}, "next": {"/search"}})
+	noFollow := &http.Client{
+		Jar: jar,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err = noFollow.PostForm(site.URL+"/auth/logout", url.Values{"csrf": {csrfMatch[1]}, "next": {"https://evil.example"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/keys" {
+		t.Errorf("logout unsafe next: %d -> %q, want 303 /keys", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	// Re-sign in briefly to test valid next=/search logout.
+	resp, _ = client.Get(site.URL + "/auth/google/login?next=" + url.QueryEscape("/search"))
+	loc2, _ := url.Parse(resp.Header.Get("Location"))
+	resp.Body.Close()
+	resp, _ = client.Get(site.URL + "/auth/google/callback?" + url.Values{"state": {loc2.Query().Get("state")}, "code": {"ok"}}.Encode())
+	p2Bytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	csrf2 := regexp.MustCompile(`name="csrf" value="([0-9a-f]{32})"`).FindStringSubmatch(string(p2Bytes))[1]
+
+	// Sign out with next=/search clears session and returns to signed-out /search.
+	resp, err = client.PostForm(site.URL+"/auth/logout", url.Values{"csrf": {csrf2}, "next": {"/search"}})
 	if err != nil {
 		t.Fatal(err)
 	}

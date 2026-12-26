@@ -1,7 +1,9 @@
 package api
 
 import (
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"html/template"
 	"log"
 	"net/http"
@@ -21,7 +23,16 @@ var searchCSS []byte
 //go:embed web/search.js
 var searchJS []byte
 
-var searchTmpl = template.Must(template.New("search.html").Parse(searchHTML))
+var (
+	searchTmpl   = template.Must(template.New("search.html").Parse(searchHTML))
+	searchCSSVer = shortAssetHash(searchCSS)
+	searchJSVer  = shortAssetHash(searchJS)
+)
+
+func shortAssetHash(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:6])
+}
 
 const searchCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 
@@ -42,7 +53,6 @@ func (s *Server) mountSearchPage(r chi.Router) {
 		g.Get("/search/api/strongs/define", s.handleStrongsDefine)
 		g.Get("/search/api/strongs/search", s.handleStrongsSearch)
 		g.Get("/search/api/strongs/verse", s.handleStrongsVerse)
-		g.Get("/search/api/list", s.handleList)
 	})
 }
 
@@ -58,6 +68,7 @@ func (s *Server) handleSearchPage(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		_ = searchTmpl.Execute(w, map[string]any{
 			"Disabled": true,
+			"CSSVer":   searchCSSVer,
 		})
 		return
 	}
@@ -74,6 +85,7 @@ func (s *Server) handleSearchPage(w http.ResponseWriter, r *http.Request) {
 		if err := searchTmpl.Execute(w, map[string]any{
 			"SignedIn": false,
 			"LoginURL": "/auth/google/login?next=" + url.QueryEscape(next),
+			"CSSVer":   searchCSSVer,
 		}); err != nil {
 			log.Printf("search page render (signed out): %v", err)
 		}
@@ -86,6 +98,8 @@ func (s *Server) handleSearchPage(w http.ResponseWriter, r *http.Request) {
 		"Email":     u.Email,
 		"CSRF":      u.CSRF,
 		"RateLimit": s.Signin.RateLimit(),
+		"CSSVer":    searchCSSVer,
+		"JSVer":     searchJSVer,
 	}); err != nil {
 		log.Printf("search page render: %v", err)
 	}

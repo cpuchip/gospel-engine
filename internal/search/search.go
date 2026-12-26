@@ -118,6 +118,13 @@ func (s *Searcher) SemanticEnabled() bool {
 	return s.embedEnabled
 }
 
+func (s *Searcher) markSemanticDown() {
+	s.embedMu.Lock()
+	s.embedEnabled = false
+	s.lastProbe = time.Now()
+	s.embedMu.Unlock()
+}
+
 // semanticClient returns the embeddings client to use for a semantic query, or
 // nil when semantic search is unavailable. When the gate is off it lazily
 // re-probes the backend at most once per reprobeCooldown; a successful probe
@@ -438,6 +445,9 @@ func (s *Searcher) keyword(ctx context.Context, opt resolvedOptions) ([]Result, 
 func (s *Searcher) semantic(ctx context.Context, client *embed.Client, opt resolvedOptions) ([]Result, error) {
 	vec, err := client.EmbedQuery(ctx, opt.Query)
 	if err != nil {
+		if ctx.Err() == nil {
+			s.markSemanticDown()
+		}
 		return nil, fmt.Errorf("embedding query: %w", err)
 	}
 	hits, err := s.nearestResolved(ctx, pgvector.NewVector(vec), opt)

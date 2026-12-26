@@ -265,6 +265,8 @@ func TestSafeNextPathAndCookie(t *testing.T) {
 		"/search",
 		"/search?q=faith",
 		"/search?tab=citations&ref=Ether+12%3A27",
+		"/search?speaker=Russell+M.+Nelson",
+		"/search?q=St.+Mark",
 	}
 	for _, p := range goodPaths {
 		if !isSafeNextPath(p) {
@@ -291,14 +293,17 @@ func TestSafeNextPathAndCookie(t *testing.T) {
 
 	h := New(nil, Config{ClientID: "id", ClientSecret: "secret", RedirectURL: "https://engine.example/auth/google/callback"})
 	exp := time.Now().Add(time.Minute).Unix()
-	signed := h.signNext("/search?q=faith", exp)
-	if got := h.checkNext(signed); got != "/search?q=faith" {
-		t.Errorf("checkNext(good) = %q", got)
+	for _, path := range []string{"/search?q=faith", "/search?speaker=Russell+M.+Nelson", "/search?q=St.+Mark"} {
+		signed := h.signNext(path, exp)
+		if got := h.checkNext(signed); got != path {
+			t.Errorf("checkNext(%q) = %q, want %q", path, got, path)
+		}
 	}
+	signed := h.signNext("/search?q=faith", exp)
 	if got := h.checkNext(h.signNext("/search?q=faith", time.Now().Add(-time.Second).Unix())); got != "" {
 		t.Errorf("checkNext(expired) = %q, want empty", got)
 	}
-	if got := h.checkNext(strings.Replace(signed, "faith", "other", 1)); got != "" {
+	if got := h.checkNext(signed[:len(signed)-1] + "0"); got != "" && signed[len(signed)-1] != '0' {
 		t.Errorf("checkNext(tampered) = %q, want empty", got)
 	}
 	// State cookie signed under a different purpose key must never validate as next.
@@ -316,17 +321,33 @@ func TestSafeNextPathAndCookie(t *testing.T) {
 			t.Errorf("unexpected engine_next cookie for unsafe next: %+v", c)
 		}
 	}
-	// Valid /search ?next= sets engine_next alongside engine_oauth.
+	// Valid /search ?next= (including dots) sets engine_next alongside engine_oauth.
 	rec = httptest.NewRecorder()
-	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/auth/google/login?next="+url.QueryEscape("/search?q=faith"), nil))
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/auth/google/login?next="+url.QueryEscape("/search?speaker=Russell+M.+Nelson"), nil))
 	var sawNext bool
 	for _, c := range rec.Result().Cookies() {
-		if c.Name == "engine_next" && h.checkNext(c.Value) == "/search?q=faith" {
+		if c.Name == "engine_next" && h.checkNext(c.Value) == "/search?speaker=Russell+M.+Nelson" {
 			sawNext = true
 		}
 	}
 	if !sawNext {
-		t.Errorf("expected signed engine_next cookie, got %+v", rec.Result().Cookies())
+		t.Errorf("expected signed engine_next cookie with dots preserved, got %+v", rec.Result().Cookies())
+	}
+
+	// Expired-session logout with next=/search goes to /search; unsafe next goes to /keys.
+	req := httptest.NewRequest(http.MethodPost, "/auth/logout", strings.NewReader("next=%2Fsearch"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/search" {
+		t.Errorf("expired-session logout next=/search: %d -> %q, want 303 /search", rec.Code, rec.Header().Get("Location"))
+	}
+	req = httptest.NewRequest(http.MethodPost, "/auth/logout", strings.NewReader("next=https%3A%2F%2Fevil.example"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/keys" {
+		t.Errorf("expired-session logout unsafe next: %d -> %q, want 303 /keys", rec.Code, rec.Header().Get("Location"))
 	}
 }
 
