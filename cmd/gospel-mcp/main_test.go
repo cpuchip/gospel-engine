@@ -154,3 +154,25 @@ func TestDispatchSearchNewTextFieldsWrongType(t *testing.T) {
 		}
 	}
 }
+
+// TestDispatchSearchCaseInsensitiveKeys verifies case-insensitive JSON keys
+// (e.g. "Query", "LIMIT") continue to work as Go struct unmarshaling did.
+func TestDispatchSearchCaseInsensitiveKeys(t *testing.T) {
+	var lastQ url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastQ = r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[]}`))
+	}))
+	defer srv.Close()
+	cli := &client{endpoint: srv.URL, http: srv.Client()}
+
+	raw := `{"Query":"faith","LIMIT":10,"Mode":"keyword","Book":"Enos","FROM_YEAR":"2020"}`
+	if _, err := cli.dispatchTool("gospel_search", json.RawMessage(raw)); err != nil {
+		t.Fatalf("case-insensitive keys failed: %v", err)
+	}
+	if lastQ.Get("q") != "faith" || lastQ.Get("limit") != "10" || lastQ.Get("mode") != "keyword" ||
+		lastQ.Get("book") != "Enos" || lastQ.Get("from_year") != "2020" {
+		t.Errorf("unexpected query params: %v", lastQ)
+	}
+}

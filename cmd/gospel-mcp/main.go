@@ -161,11 +161,23 @@ func (c *client) handleToolCall(enc *json.Encoder, req *rpcReq) {
 func (c *client) dispatchTool(name string, args json.RawMessage) (string, error) {
 	switch name {
 	case "gospel_search":
-		// Decode field by field so mistyped pre-existing fields (query, mode,
-		// sources, limit, speaker) keep their prior tolerant behavior and never
-		// drop a valid new filter, while the new text and year fields validate
-		// strictly and name the offending field on error.
-		var raw map[string]json.RawMessage
+		// Decode into a struct of json.RawMessage so keys match case-insensitively
+		// (e.g. "Query", "LIMIT" as Go struct unmarshaling did) while each field
+		// decodes independently: mistyped pre-existing fields keep tolerant
+		// behavior without dropping valid new filters, and new text/year fields
+		// validate strictly.
+		var raw struct {
+			Query      json.RawMessage `json:"query"`
+			Mode       json.RawMessage `json:"mode"`
+			Sources    json.RawMessage `json:"sources"`
+			Limit      json.RawMessage `json:"limit"`
+			Speaker    json.RawMessage `json:"speaker"`
+			Volume     json.RawMessage `json:"volume"`
+			Book       json.RawMessage `json:"book"`
+			Collection json.RawMessage `json:"collection"`
+			FromYear   json.RawMessage `json:"from_year"`
+			ToYear     json.RawMessage `json:"to_year"`
+		}
 		_ = json.Unmarshal(args, &raw)
 
 		var (
@@ -175,20 +187,20 @@ func (c *client) dispatchTool(name string, args json.RawMessage) (string, error)
 			limit   int
 			speaker string
 		)
-		if v, ok := raw["query"]; ok {
-			_ = json.Unmarshal(v, &query)
+		if len(raw.Query) > 0 {
+			_ = json.Unmarshal(raw.Query, &query)
 		}
-		if v, ok := raw["mode"]; ok {
-			_ = json.Unmarshal(v, &mode)
+		if len(raw.Mode) > 0 {
+			_ = json.Unmarshal(raw.Mode, &mode)
 		}
-		if v, ok := raw["sources"]; ok {
-			_ = json.Unmarshal(v, &sources)
+		if len(raw.Sources) > 0 {
+			_ = json.Unmarshal(raw.Sources, &sources)
 		}
-		if v, ok := raw["limit"]; ok {
-			_ = json.Unmarshal(v, &limit)
+		if len(raw.Limit) > 0 {
+			_ = json.Unmarshal(raw.Limit, &limit)
 		}
-		if v, ok := raw["speaker"]; ok {
-			_ = json.Unmarshal(v, &speaker)
+		if len(raw.Speaker) > 0 {
+			_ = json.Unmarshal(raw.Speaker, &speaker)
 		}
 
 		q := url.Values{}
@@ -205,32 +217,31 @@ func (c *client) dispatchTool(name string, args json.RawMessage) (string, error)
 		if strings.TrimSpace(speaker) != "" {
 			q.Set("speaker", strings.TrimSpace(speaker))
 		}
-		for _, field := range []string{"volume", "book", "collection"} {
-			v, ok := raw[field]
-			if !ok {
-				continue
-			}
-			trimmed := bytes.TrimSpace(v)
+		for _, item := range []struct {
+			name string
+			val  json.RawMessage
+		}{
+			{"volume", raw.Volume},
+			{"book", raw.Book},
+			{"collection", raw.Collection},
+		} {
+			trimmed := bytes.TrimSpace(item.val)
 			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 				continue
 			}
 			var s string
 			if err := json.Unmarshal(trimmed, &s); err != nil {
-				return "", fmt.Errorf("invalid %s: must be a string", field)
+				return "", fmt.Errorf("invalid %s: must be a string", item.name)
 			}
 			if strings.TrimSpace(s) != "" {
-				q.Set(field, strings.TrimSpace(s))
+				q.Set(item.name, strings.TrimSpace(s))
 			}
 		}
-		if v, ok := raw["from_year"]; ok {
-			if s, ok := rawJSONScalar(v); ok {
-				q.Set("from_year", s)
-			}
+		if s, ok := rawJSONScalar(raw.FromYear); ok {
+			q.Set("from_year", s)
 		}
-		if v, ok := raw["to_year"]; ok {
-			if s, ok := rawJSONScalar(v); ok {
-				q.Set("to_year", s)
-			}
+		if s, ok := rawJSONScalar(raw.ToYear); ok {
+			q.Set("to_year", s)
 		}
 		return c.callJSON("GET", "/api/search?"+q.Encode(), nil)
 
