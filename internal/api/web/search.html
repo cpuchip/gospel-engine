@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Search · gospel-engine</title>
+<link rel="stylesheet" href="/search/app.css">
+{{if .SignedIn}}<script defer src="/search/app.js"></script>{{end}}
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand-row">
+      <a class="brand" href="/">gospel-engine</a>
+      <nav class="site-nav" aria-label="Site navigation">
+        <a href="/search" class="active" aria-current="page">Search</a>
+        <a href="/keys">Keys</a>
+        <a href="/privacy">Privacy</a>
+      </nav>
+    </div>
+    {{if .SignedIn}}
+    <div class="account-row">
+      <span class="user-email">{{.Email}}</span>
+      <form class="inline" method="post" action="/auth/logout">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="next" value="/search">
+        <button type="submit" class="btn quiet sm">Sign out</button>
+      </form>
+    </div>
+    {{end}}
+  </header>
+
+{{if .Disabled}}
+  <main class="gate">
+    <h1>Search</h1>
+    <div class="panel error">Sign-in is not configured on this server.</div>
+  </main>
+{{else if not .SignedIn}}
+  <main class="gate">
+    <h1>Sign in to search</h1>
+    <div class="panel">
+      <p>Sign in with Google to search scriptures, conference talks, manuals, books, study aids, cross-references, citations, and Strong's concordance directly on this site.</p>
+      <p class="gate-actions"><a class="btn primary" href="{{.LoginURL}}">Sign in with Google</a></p>
+      <p class="muted small">The engine asks Google only for your account ID and email address. See <a href="/privacy">privacy</a>.</p>
+    </div>
+  </main>
+{{else}}
+  <main id="app" class="app">
+    <div class="tabs" role="tablist" aria-label="Search tools">
+      <button type="button" class="tab active" role="tab" aria-selected="true" data-tab="search">Search</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="reference">Reference</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="related">Related</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="citations">Citations</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="strongs">Strong's</button>
+    </div>
+
+    <!-- 1. Full Search -->
+    <section class="tool-panel" data-panel="search">
+      <form id="form-search" class="search-form">
+        <div class="query-row">
+          <input id="s-query" type="search" name="q" placeholder="Search scriptures, talks, manuals, books, study aids…" autocomplete="off" required>
+          <button type="submit" class="btn primary">Search</button>
+        </div>
+
+        <div class="mode-row">
+          <div class="seg" role="group" aria-label="Search mode">
+            <button type="button" class="seg-btn active" data-mode="hybrid">Hybrid</button>
+            <button type="button" class="seg-btn" data-mode="keyword">Keyword</button>
+            <button type="button" class="seg-btn" data-mode="semantic">Semantic</button>
+          </div>
+          <button type="button" id="toggle-filters" class="btn quiet sm" aria-expanded="false">Filters <span id="filter-badge" class="badge hidden">0</span></button>
+        </div>
+
+        <div id="filter-drawer" class="filters">
+          <div class="filter-grid">
+            <label class="field">
+              <span>Source</span>
+              <select id="s-source">
+                <option value="">All sources</option>
+                <option value="scriptures">Scriptures</option>
+                <option value="talks">Conference talks</option>
+                <option value="manuals">Manuals</option>
+                <option value="books">Books</option>
+                <option value="study_aids">Study aids</option>
+              </select>
+            </label>
+
+            <label class="field" data-scope="scriptures">
+              <span>Volume</span>
+              <select id="s-volume">
+                <option value="">Any volume</option>
+              </select>
+            </label>
+
+            <label class="field" data-scope="scriptures">
+              <span>Book</span>
+              <select id="s-book">
+                <option value="">Any book</option>
+              </select>
+            </label>
+
+            <label class="field" data-scope="talks">
+              <span>Speaker</span>
+              <input id="s-speaker" type="text" placeholder="e.g. Bednar, Nelson">
+            </label>
+
+            <label class="field" data-scope="talks">
+              <span>From year</span>
+              <input id="s-from-year" type="number" min="1" max="9999" inputmode="numeric" placeholder="1971">
+            </label>
+
+            <label class="field" data-scope="talks">
+              <span>To year</span>
+              <input id="s-to-year" type="number" min="1" max="9999" inputmode="numeric" placeholder="2026">
+            </label>
+
+            <label class="field wide" data-scope="collections">
+              <span>Collection (manuals, books, study aids)</span>
+              <select id="s-collection">
+                <option value="">Any collection</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Limit</span>
+              <select id="s-limit">
+                <option value="20">20</option>
+                <option value="10">10</option>
+                <option value="50">50</option>
+                <option value="100">100</option>
+              </select>
+            </label>
+          </div>
+          <div class="filter-actions">
+            <button type="button" id="clear-filters" class="btn quiet sm">Clear filters</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <!-- 2. Reference / Record Lookup -->
+    <section class="tool-panel hidden" data-panel="reference">
+      <form id="form-reference" class="search-form">
+        <div class="query-row">
+          <input id="r-ref" type="text" placeholder="e.g. 1 Nephi 3:7, D&amp;C 93:24-30, Mosiah 4" autocomplete="off">
+          <button type="submit" class="btn primary">Look up</button>
+        </div>
+        <div class="check-row">
+          <label class="check"><input id="r-xrefs" type="checkbox"> Cross-references</label>
+          <label class="check"><input id="r-strongs" type="checkbox"> Strong's tagging (OT/NT)</label>
+          <label class="check hidden" id="r-clean-wrap"><input id="r-clean" type="checkbox" checked> Clean prose</label>
+        </div>
+      </form>
+    </section>
+
+    <!-- 3. Related Passages -->
+    <section class="tool-panel hidden" data-panel="related">
+      <form id="form-related" class="search-form">
+        <div class="query-row">
+          <input id="rel-ref" type="text" placeholder="e.g. Ether 12:27, D&amp;C 93:24-30, Mosiah 4" autocomplete="off">
+          <button type="submit" class="btn primary">Find related</button>
+        </div>
+        <div class="filter-grid compact">
+          <label class="field">
+            <span>Hops</span>
+            <select id="rel-hops">
+              <option value="1">1 hop (direct links)</option>
+              <option value="2">2 hops</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Limit</span>
+            <select id="rel-limit">
+              <option value="30">30</option>
+              <option value="60">60</option>
+              <option value="100">100</option>
+            </select>
+          </label>
+          <div class="field wide">
+            <span>Include kinds</span>
+            <div class="check-row">
+              <label class="check"><input type="checkbox" class="rel-kind" value="verses" checked> Verses</label>
+              <label class="check"><input type="checkbox" class="rel-kind" value="talks" checked> Talks</label>
+              <label class="check"><input type="checkbox" class="rel-kind" value="manuals" checked> Manuals</label>
+              <label class="check"><input type="checkbox" class="rel-kind" value="aids" checked> Study aids</label>
+            </div>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <!-- 4. Citations (BYU Scripture Citation Index) -->
+    <section class="tool-panel hidden" data-panel="citations">
+      <form id="form-citations" class="search-form">
+        <div class="query-row">
+          <input id="c-ref" type="text" placeholder="Verse or range, e.g. Ether 12:27, John 3:16" autocomplete="off" required>
+          <button type="submit" class="btn primary">Who cited it</button>
+        </div>
+        <div class="filter-grid compact">
+          <label class="field">
+            <span>Show up to</span>
+            <select id="c-limit">
+              <option value="">All citations</option>
+              <option value="25">25 newest</option>
+              <option value="50">50 newest</option>
+              <option value="100">100 newest</option>
+            </select>
+          </label>
+        </div>
+      </form>
+    </section>
+
+    <!-- 5. Strong's Concordance -->
+    <section class="tool-panel hidden" data-panel="strongs">
+      <div class="seg strongs-seg" role="group" aria-label="Strong's lookup mode">
+        <button type="button" class="seg-btn active" data-smode="define">By number</button>
+        <button type="button" class="seg-btn" data-smode="search">By word</button>
+        <button type="button" class="seg-btn" data-smode="verse">By KJV verse</button>
+      </div>
+      <form id="form-strongs" class="search-form">
+        <div class="query-row">
+          <input id="st-input" type="text" placeholder="e.g. G26 or H7225" autocomplete="off" required>
+          <button type="submit" class="btn primary">Look up</button>
+        </div>
+      </form>
+    </section>
+
+    <div id="status-bar" class="status-bar muted" aria-live="polite"></div>
+    <div id="error-box" class="panel error hidden" role="alert"></div>
+    <div id="results" class="results"></div>
+  </main>
+
+  <footer class="foot">
+    <span>Limit: {{.RateLimit}} requests/min per signed-in account</span> ·
+    <a href="/">Home</a> · <a href="/keys">Your keys</a> · <a href="/privacy">Privacy</a>
+  </footer>
+{{end}}
+</div>
+</body>
+</html>

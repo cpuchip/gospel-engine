@@ -260,4 +260,74 @@ func TestFlowAgainstPostgres(t *testing.T) {
 	}
 }
 
+func TestSafeNextPathAndCookie(t *testing.T) {
+	goodPaths := []string{
+		"/search",
+		"/search?q=faith",
+		"/search?tab=citations&ref=Ether+12%3A27",
+	}
+	for _, p := range goodPaths {
+		if !isSafeNextPath(p) {
+			t.Errorf("isSafeNextPath(%q) = false, want true", p)
+		}
+	}
+	badPaths := []string{
+		"",
+		"/",
+		"/keys",
+		"/search2",
+		"/search/foo",
+		"//evil.example/search",
+		"https://evil.example/search",
+		"/search?q=a\r\nX-Injected: 1",
+		"/search?q=a\\b",
+		"/search?" + strings.Repeat("a", 1100),
+	}
+	for _, p := range badPaths {
+		if isSafeNextPath(p) {
+			t.Errorf("isSafeNextPath(%q) = true, want false", p)
+		}
+	}
+
+	h := New(nil, Config{ClientID: "id", ClientSecret: "secret", RedirectURL: "https://engine.example/auth/google/callback"})
+	exp := time.Now().Add(time.Minute).Unix()
+	signed := h.signNext("/search?q=faith", exp)
+	if got := h.checkNext(signed); got != "/search?q=faith" {
+		t.Errorf("checkNext(good) = %q", got)
+	}
+	if got := h.checkNext(h.signNext("/search?q=faith", time.Now().Add(-time.Second).Unix())); got != "" {
+		t.Errorf("checkNext(expired) = %q, want empty", got)
+	}
+	if got := h.checkNext(strings.Replace(signed, "faith", "other", 1)); got != "" {
+		t.Errorf("checkNext(tampered) = %q, want empty", got)
+	}
+	// State cookie signed under a different purpose key must never validate as next.
+	if got := h.checkNext(h.signState("/search", exp)); got != "" {
+		t.Errorf("checkNext(state cookie) = %q, want empty", got)
+	}
+
+	// Open-redirect ?next= on /auth/google/login must not set engine_next cookie.
+	r := chi.NewRouter()
+	h.Mount(r)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/auth/google/login?next=https://evil.example", nil))
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "engine_next" {
+			t.Errorf("unexpected engine_next cookie for unsafe next: %+v", c)
+		}
+	}
+	// Valid /search ?next= sets engine_next alongside engine_oauth.
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/auth/google/login?next="+url.QueryEscape("/search?q=faith"), nil))
+	var sawNext bool
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "engine_next" && h.checkNext(c.Value) == "/search?q=faith" {
+			sawNext = true
+		}
+	}
+	if !sawNext {
+		t.Errorf("expected signed engine_next cookie, got %+v", rec.Result().Cookies())
+	}
+}
+
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }

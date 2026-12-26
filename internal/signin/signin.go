@@ -94,6 +94,66 @@ func New(database *db.DB, cfg Config) *Handler {
 	}
 }
 
+// SessionUser is the signed-in user resolved from the session cookie.
+type SessionUser struct {
+	UserID int64
+	Email  string
+	CSRF   string
+}
+
+// CurrentUser returns the signed-in user for r, or nil when signed out.
+func (h *Handler) CurrentUser(ctx context.Context, r *http.Request) *SessionUser {
+	s := h.currentSession(ctx, r)
+	if s == nil {
+		return nil
+	}
+	return &SessionUser{UserID: s.userID, Email: s.email, CSRF: s.csrf}
+}
+
+// RateLimit returns the per-person requests-per-minute limit (same as a key).
+func (h *Handler) RateLimit() int {
+	return keyRateLimit
+}
+
+// isSafeNextPath accepts only an in-site /search path (with optional query)
+// so sign-in from /search can return to the same search URL without allowing
+// an open redirect.
+func isSafeNextPath(p string) bool {
+	if p == "" || len(p) > 1024 {
+		return false
+	}
+	if p != "/search" && !strings.HasPrefix(p, "/search?") {
+		return false
+	}
+	return !strings.ContainsAny(p, "\\\r\n")
+}
+
+func (h *Handler) signNext(next string, exp int64) string {
+	enc := url.QueryEscape(next)
+	m := hmac.New(sha256.New, []byte("engine-oauth-next:"+h.Cfg.ClientSecret))
+	fmt.Fprintf(m, "%s.%d", enc, exp)
+	return fmt.Sprintf("%s.%d.%s", enc, exp, hex.EncodeToString(m.Sum(nil)))
+}
+
+func (h *Handler) checkNext(cookieVal string) string {
+	parts := strings.Split(cookieVal, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	exp, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || h.now().Unix() >= exp {
+		return ""
+	}
+	next, err := url.QueryUnescape(parts[0])
+	if err != nil || !isSafeNextPath(next) {
+		return ""
+	}
+	if !hmac.Equal([]byte(h.signNext(next, exp)), []byte(cookieVal)) {
+		return ""
+	}
+	return next
+}
+
 // Enabled reports whether a Google client is configured.
 func (h *Handler) Enabled() bool {
 	return h.Cfg.ClientID != "" && h.Cfg.ClientSecret != "" && h.Cfg.RedirectURL != ""
@@ -373,7 +433,13 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := randomHex(16)
-	h.setCookie(w, "engine_oauth", h.signState(state, h.now().Add(stateLife).Unix()), int(stateLife/time.Second))
+	exp := h.now().Add(stateLife).Unix()
+	h.setCookie(w, "engine_oauth", h.signState(state, exp), int(stateLife/time.Second))
+	if next := r.URL.Query().Get("next"); isSafeNextPath(next) {
+		h.setCookie(w, "engine_next", h.signNext(next, exp), int(stateLife/time.Second))
+	} else if _, err := r.Cookie(h.cookie("engine_next")); err == nil {
+		h.setCookie(w, "engine_next", "", -1)
+	}
 	q := url.Values{
 		"client_id":     {h.Cfg.ClientID},
 		"redirect_uri":  {h.Cfg.RedirectURL},
@@ -441,7 +507,14 @@ func (h *Handler) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.setCookie(w, "engine_session", token, int(sessionLife/time.Second))
-	http.Redirect(w, r, "/keys", http.StatusFound)
+	dest := "/keys"
+	if nc, err := r.Cookie(h.cookie("engine_next")); err == nil {
+		h.setCookie(w, "engine_next", "", -1)
+		if next := h.checkNext(nc.Value); next != "" {
+			dest = next
+		}
+	}
+	http.Redirect(w, r, dest, http.StatusFound)
 }
 
 func (h *Handler) exchange(ctx context.Context, code string) (*userInfo, error) {
@@ -500,5 +573,9 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 		log.Printf("signin: logout: %v", err)
 	}
 	h.setCookie(w, "engine_session", "", -1)
-	http.Redirect(w, r, "/keys", http.StatusSeeOther)
+	dest := "/keys"
+	if next := r.PostFormValue("next"); isSafeNextPath(next) {
+		dest = next
+	}
+	http.Redirect(w, r, dest, http.StatusSeeOther)
 }

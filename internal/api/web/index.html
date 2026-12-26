@@ -105,7 +105,7 @@
 <body>
 <div class="container">
   <h1>gospel-engine</h1>
-  <p class="tagline">Scripture search, conference talks, and study-aid API — powered by PostgreSQL + pgvector.</p>
+  <p class="tagline">Scripture search, conference talks, and study-aid API — powered by PostgreSQL + pgvector. <a href="/search">Open search</a> · <a href="/keys">Your keys</a></p>
 
   <h2>Status</h2>
   <div class="panel">
@@ -159,7 +159,7 @@ GET /api/list?type=scriptures</code></pre>
   <p>Each key may make 600 requests a minute, shared by the API and the hosted MCP; keys issued earlier keep the limit they were given. Over it, the server answers <code>429 Too Many Requests</code> with a <code>Retry-After</code> header giving the seconds to wait.</p>
 
   <footer>
-    gospel-engine · <a href="/keys">your keys</a> · <a href="/privacy">privacy</a> · <a href="/api/health">health</a> · <a href="/api/version">version</a>
+    gospel-engine · <a href="/search">search</a> · <a href="/keys">your keys</a> · <a href="/privacy">privacy</a> · <a href="/api/health">health</a> · <a href="/api/version">version</a>
   </footer>
 </div>
 

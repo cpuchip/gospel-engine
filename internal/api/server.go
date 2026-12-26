@@ -64,6 +64,7 @@ func (s *Server) Router() http.Handler {
 	if s.Signin != nil {
 		s.Signin.Mount(r)
 	}
+	s.mountSearchPage(r)
 
 	// Authenticated API.
 	r.Group(func(g chi.Router) {
@@ -298,6 +299,7 @@ type verseRow struct {
 	Reference string `json:"reference"`
 	Text      string `json:"text"`
 	FilePath  string `json:"file_path"`
+	WebURL    string `json:"web_url,omitempty"`
 }
 
 func (s *Server) getByReference(w http.ResponseWriter, r *http.Request, ref string, crossRefs, strongs bool) {
@@ -358,6 +360,7 @@ func (s *Server) getSingleVerse(w http.ResponseWriter, r *http.Request, queryRef
 		http.Error(w, s.notFoundReason(r.Context(), p), http.StatusNotFound)
 		return
 	}
+	v.WebURL = search.WebURLFromFilePath(v.FilePath)
 	resp := map[string]any{
 		"source_type":     "scriptures",
 		"reference_query": queryRef,
@@ -405,6 +408,7 @@ func (s *Server) getVerseRange(w http.ResponseWriter, r *http.Request, queryRef 
 		if err := rows.Scan(&v.ID, &v.Volume, &v.Book, &v.Chapter, &v.Verse, &v.Reference, &v.Text, &v.FilePath); err != nil {
 			continue
 		}
+		v.WebURL = search.WebURLFromFilePath(v.FilePath)
 		verses = append(verses, v)
 	}
 	if len(verses) == 0 {
@@ -444,18 +448,22 @@ func (s *Server) getChapter(w http.ResponseWriter, r *http.Request, queryRef str
 		http.Error(w, s.notFoundReason(r.Context(), p), http.StatusNotFound)
 		return
 	}
+	chObj := map[string]any{
+		"id":           id,
+		"volume":       volume,
+		"book":         book,
+		"chapter":      chapter,
+		"title":        title,
+		"full_content": fullContent,
+		"file_path":    filePath,
+	}
+	if u := search.WebURLFromFilePath(filePath); u != "" {
+		chObj["web_url"] = u
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"source_type":     "chapters",
 		"reference_query": queryRef,
-		"chapter": map[string]any{
-			"id":           id,
-			"volume":       volume,
-			"book":         book,
-			"chapter":      chapter,
-			"title":        title,
-			"full_content": fullContent,
-			"file_path":    filePath,
-		},
+		"chapter":         chObj,
 	})
 }
 
@@ -518,6 +526,11 @@ func (s *Server) getByID(w http.ResponseWriter, r *http.Request, typ string, id 
 	// format=clean: the prose without footnote markers, anchors and link targets
 	if ct, ok := out["content"].(string); ok && clean {
 		out["content"], out["format"] = cleanMarkup(ct), "clean"
+	}
+	if fp, ok := out["file_path"].(string); ok {
+		if u := search.WebURLFromFilePath(fp); u != "" {
+			out["web_url"] = u
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }

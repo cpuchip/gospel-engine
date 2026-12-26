@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/cpuchip/gospel-engine/internal/indexer"
+	"github.com/cpuchip/gospel-engine/internal/search"
 )
 
 // /api/related — the passages the library itself links to a passage, one or
@@ -66,6 +67,7 @@ type relatedResult struct {
 	Month     string      `json:"month,omitempty"`
 	Paragraph *int        `json:"paragraph,omitempty"`
 	Text      string      `json:"text,omitempty"`
+	WebURL    string      `json:"web_url,omitempty"`
 }
 
 func (s *Server) handleRelated(w http.ResponseWriter, r *http.Request) {
@@ -331,7 +333,7 @@ LIMIT $4`
 // fill copies resolved display fields onto r, keeping r's walk fields.
 func fill(r *relatedResult, d relatedResult) {
 	r.Kind, r.ID, r.Reference, r.Title, r.Speaker = d.Kind, d.ID, d.Reference, d.Title, d.Speaker
-	r.Year, r.Month, r.Paragraph, r.Text = d.Year, d.Month, d.Paragraph, d.Text
+	r.Year, r.Month, r.Paragraph, r.Text, r.WebURL = d.Year, d.Month, d.Paragraph, d.Text, d.WebURL
 }
 
 // resolveNodes looks up display fields for node keys, a batched query per kind.
@@ -358,7 +360,11 @@ func (s *Server) resolveNodes(ctx context.Context, keys []string) (map[string]re
 		case "c":
 			parts := strings.Split(rest, "/")
 			if len(parts) == 3 {
-				out[k] = relatedResult{Kind: "chapter", Reference: indexer.BookDisplayName(parts[1]) + " " + parts[2]}
+				out[k] = relatedResult{
+					Kind:      "chapter",
+					Reference: indexer.BookDisplayName(parts[1]) + " " + parts[2],
+					WebURL:    "https://www.churchofjesuschrist.org/study/scriptures/" + parts[0] + "/" + parts[1] + "/" + parts[2] + "?lang=eng",
+				}
 			}
 		case "t", "m":
 			id, p, ok := parseParagraphKey(rest)
@@ -382,7 +388,7 @@ func (s *Server) resolveNodes(ctx context.Context, keys []string) (map[string]re
 
 	if len(vVol) > 0 {
 		rows, err := s.DB.Pool.Query(ctx, `
-			SELECT s.id, s.volume, s.book, s.chapter, s.verse, s.reference, s.text
+			SELECT s.id, s.volume, s.book, s.chapter, s.verse, s.reference, s.text, s.file_path
 			FROM unnest($1::text[], $2::text[], $3::int[], $4::int[]) AS k(volume, book, chapter, verse)
 			JOIN scriptures s USING (volume, book, chapter, verse)`, vVol, vBook, vCh, vV)
 		if err != nil {
@@ -390,13 +396,14 @@ func (s *Server) resolveNodes(ctx context.Context, keys []string) (map[string]re
 		}
 		for rows.Next() {
 			var d relatedResult
-			var vol, book string
+			var vol, book, fp string
 			var ch, v int
-			if err := rows.Scan(&d.ID, &vol, &book, &ch, &v, &d.Reference, &d.Text); err != nil {
+			if err := rows.Scan(&d.ID, &vol, &book, &ch, &v, &d.Reference, &d.Text, &fp); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			d.Kind = "verse"
+			d.WebURL = search.WebURLFromFilePath(fp)
 			out[indexer.VerseKey(vol, book, ch, v)] = d
 		}
 		rows.Close()
@@ -410,29 +417,30 @@ func (s *Server) resolveNodes(ctx context.Context, keys []string) (map[string]re
 		for id := range ids {
 			list = append(list, id)
 		}
-		sel := `SELECT id, title, speaker, year, month, content FROM talks WHERE id = ANY($1)`
+		sel := `SELECT id, title, speaker, year, month, content, file_path FROM talks WHERE id = ANY($1)`
 		if table == "manuals" {
-			sel = `SELECT id, title, '', 0, '', content FROM manuals WHERE id = ANY($1)`
+			sel = `SELECT id, title, '', 0, '', content, file_path FROM manuals WHERE id = ANY($1)`
 		}
 		rows, err := s.DB.Pool.Query(ctx, sel, list)
 		if err != nil {
 			return nil, fmt.Errorf("resolve %s: %w", table, err)
 		}
 		type row struct {
-			title, speaker, month string
-			year                  int
-			paras                 []string
+			title, speaker, month, webURL string
+			year                          int
+			paras                         []string
 		}
 		got := map[int64]row{}
 		for rows.Next() {
 			var id int64
 			var rw row
-			var content string
-			if err := rows.Scan(&id, &rw.title, &rw.speaker, &rw.year, &rw.month, &content); err != nil {
+			var content, fp string
+			if err := rows.Scan(&id, &rw.title, &rw.speaker, &rw.year, &rw.month, &content, &fp); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			rw.paras = indexer.Paragraphs(content)
+			rw.webURL = search.WebURLFromFilePath(fp)
 			got[id] = rw
 		}
 		rows.Close()
@@ -444,7 +452,7 @@ func (s *Server) resolveNodes(ctx context.Context, keys []string) (map[string]re
 			if !ok {
 				continue
 			}
-			d.Title, d.Speaker, d.Year, d.Month = rw.title, rw.speaker, rw.year, rw.month
+			d.Title, d.Speaker, d.Year, d.Month, d.WebURL = rw.title, rw.speaker, rw.year, rw.month, rw.webURL
 			if d.Paragraph != nil && *d.Paragraph < len(rw.paras) {
 				d.Text = rw.paras[*d.Paragraph]
 			}
@@ -454,7 +462,7 @@ func (s *Server) resolveNodes(ctx context.Context, keys []string) (map[string]re
 
 	if len(aidTypes) > 0 {
 		rows, err := s.DB.Pool.Query(ctx, `
-			SELECT a.id, a.aid_type, a.slug, a.title
+			SELECT a.id, a.aid_type, a.slug, a.title, a.file_path
 			FROM unnest($1::text[], $2::text[]) AS k(aid_type, slug)
 			JOIN study_aids a USING (aid_type, slug)`, aidTypes, aidSlugs)
 		if err != nil {
@@ -462,13 +470,14 @@ func (s *Server) resolveNodes(ctx context.Context, keys []string) (map[string]re
 		}
 		for rows.Next() {
 			var d relatedResult
-			var typ, slug, title string
-			if err := rows.Scan(&d.ID, &typ, &slug, &title); err != nil {
+			var typ, slug, title, fp string
+			if err := rows.Scan(&d.ID, &typ, &slug, &title, &fp); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			d.Kind = "study_aid"
 			d.Title = aidPrefix[typ] + title
+			d.WebURL = search.WebURLFromFilePath(fp)
 			out[indexer.AidKey(typ, slug)] = d
 		}
 		rows.Close()

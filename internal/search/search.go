@@ -198,7 +198,7 @@ func (s *Searcher) decorate(res []Result) []Result {
 		return res // file_path only — no web URL
 	}
 	for i := range res {
-		if u := webURLFromFilePath(res[i].FilePath); u != "" {
+		if u := WebURLFromFilePath(res[i].FilePath); u != "" {
 			res[i].WebURL = u
 		}
 		if s.LinkMode == "web" {
@@ -208,12 +208,16 @@ func (s *Searcher) decorate(res []Result) []Result {
 	return res
 }
 
-// webURLFromFilePath maps a gospel-library markdown path to its canonical
+// WebURLFromFilePath maps a gospel-library markdown path to its canonical
 // churchofjesuschrist.org study URL: <lang>/<study-path>.md →
 // .../study/<study-path>?lang=<lang> (e.g. eng/scriptures/bofm/mosiah/2.md →
 // https://www.churchofjesuschrist.org/study/scriptures/bofm/mosiah/2?lang=eng).
 // Returns "" for paths outside gospel-library (e.g. books), which have no
 // canonical web home — works whether the path is absolute or relative.
+func WebURLFromFilePath(fp string) string {
+	return webURLFromFilePath(fp)
+}
+
 func webURLFromFilePath(fp string) string {
 	// Books (and other non-gospel-library sources) have no canonical web home.
 	if fp == "" || strings.Contains(fp, "/books/") || strings.HasPrefix(fp, "books/") {

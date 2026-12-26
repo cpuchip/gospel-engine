@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/cpuchip/gospel-engine/internal/search"
 )
 
 // Strong's concordance (v3): the lexicon, a reverse search by English word,
@@ -210,11 +212,17 @@ func (s *Server) handleStrongsVerse(w http.ResponseWriter, r *http.Request) {
 	type out struct {
 		Reference string        `json:"reference"`
 		Text      string        `json:"text"`
+		WebURL    string        `json:"web_url,omitempty"`
 		Words     []strongsWord `json:"words"`
 	}
 	res := make([]out, 0, len(verses))
 	for _, v := range verses {
-		res = append(res, out{Reference: v.Reference, Text: v.Text, Words: tagged[v.Verse]})
+		res = append(res, out{
+			Reference: v.Reference,
+			Text:      v.Text,
+			WebURL:    search.WebURLFromFilePath(v.FilePath),
+			Words:     tagged[v.Verse],
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"verses": res, "source": strongsAttribution})
 }
