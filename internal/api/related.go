@@ -67,10 +67,15 @@ type relatedResult struct {
 	Month     string      `json:"month,omitempty"`
 	Paragraph *int        `json:"paragraph,omitempty"`
 	Text      string      `json:"text,omitempty"`
+	Excerpt   string      `json:"excerpt,omitempty"`
 	WebURL    string      `json:"web_url,omitempty"`
 }
 
 func (s *Server) handleRelated(w http.ResponseWriter, r *http.Request) {
+	s.serveRelated(w, r, false)
+}
+
+func (s *Server) serveRelated(w http.ResponseWriter, r *http.Request, withExcerpt bool) {
 	q := r.URL.Query()
 	hops := 1
 	if h := q.Get("hops"); h != "" {
@@ -135,6 +140,13 @@ func (s *Server) handleRelated(w http.ResponseWriter, r *http.Request) {
 		log.Printf("related: walk %v hops=%d: %v", seeds[:min(len(seeds), 3)], hops, err)
 		http.Error(w, "related lookup failed (or took too long)", http.StatusInternalServerError)
 		return
+	}
+	if withExcerpt {
+		for i := range results {
+			if results[i].Text != "" && results[i].Kind != "verse" {
+				results[i].Excerpt = makeExcerpt(results[i].Text, "", 300)
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"seeds":   seeds,

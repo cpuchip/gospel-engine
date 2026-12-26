@@ -163,10 +163,26 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 // ============================================================================
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	q, mode, results, ok := s.runSearchQuery(w, r)
+	if !ok {
+		return
+	}
+	resp := map[string]any{
+		"query":   q,
+		"mode":    string(mode),
+		"results": results,
+	}
+	if mode == search.ModeHybrid && !s.Searcher.SemanticEnabled() {
+		resp["semantic_unavailable"] = true
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) runSearchQuery(w http.ResponseWriter, r *http.Request) (string, search.Mode, []search.Result, bool) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
 		http.Error(w, "missing q", http.StatusBadRequest)
-		return
+		return "", "", nil, false
 	}
 	mode := search.Mode(strings.ToLower(r.URL.Query().Get("mode")))
 	if mode == "" {
@@ -188,7 +204,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		v, err := strconv.Atoi(raw)
 		if err != nil || v <= 0 || v > 9999 {
 			http.Error(w, fmt.Sprintf("invalid from_year %q: must be a year between 1 and 9999", raw), http.StatusBadRequest)
-			return
+			return "", "", nil, false
 		}
 		fromYear = v
 	}
@@ -196,7 +212,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		v, err := strconv.Atoi(raw)
 		if err != nil || v <= 0 || v > 9999 {
 			http.Error(w, fmt.Sprintf("invalid to_year %q: must be a year between 1 and 9999", raw), http.StatusBadRequest)
-			return
+			return "", "", nil, false
 		}
 		toYear = v
 	}
@@ -220,25 +236,17 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		var filterErr *search.InvalidFilterError
 		if errors.As(err, &filterErr) {
 			http.Error(w, filterErr.Error(), http.StatusBadRequest)
-			return
+			return "", "", nil, false
 		}
 		log.Printf("search failed (mode=%s): %v", mode, err)
 		if mode == search.ModeSemantic {
 			http.Error(w, "Search by meaning is not available right now. Try exact words instead.", http.StatusServiceUnavailable)
-			return
+			return "", "", nil, false
 		}
 		http.Error(w, "Search failed. Try again in a moment.", http.StatusInternalServerError)
-		return
+		return "", "", nil, false
 	}
-	resp := map[string]any{
-		"query":   q,
-		"mode":    string(mode),
-		"results": results,
-	}
-	if mode == search.ModeHybrid && !s.Searcher.SemanticEnabled() {
-		resp["semantic_unavailable"] = true
-	}
-	writeJSON(w, http.StatusOK, resp)
+	return q, mode, results, true
 }
 
 // ============================================================================
@@ -267,6 +275,10 @@ func (s *Server) handleFilters(w http.ResponseWriter, r *http.Request) {
 const maxRangeVerses = 50
 
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
+	s.serveGet(w, r, cleanMarkup)
+}
+
+func (s *Server) serveGet(w http.ResponseWriter, r *http.Request, cleaner func(string) string) {
 	ref := strings.TrimSpace(r.URL.Query().Get("ref"))
 	if ref == "" {
 		// Accept the schema-correct name too. Server-side both work; agents
@@ -292,7 +304,7 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad id", http.StatusBadRequest)
 			return
 		}
-		s.getByID(w, r, typ, id, clean)
+		s.getByID(w, r, typ, id, clean, cleaner)
 		return
 	}
 	http.Error(w, "provide either reference= or (type= and id=)", http.StatusBadRequest)
@@ -476,7 +488,7 @@ func (s *Server) getChapter(w http.ResponseWriter, r *http.Request, queryRef str
 	})
 }
 
-func (s *Server) getByID(w http.ResponseWriter, r *http.Request, typ string, id int64, clean bool) {
+func (s *Server) getByID(w http.ResponseWriter, r *http.Request, typ string, id int64, clean bool, cleaner func(string) string) {
 	var (
 		query string
 		out   = map[string]any{"source_type": typ, "id": id}
@@ -534,7 +546,10 @@ func (s *Server) getByID(w http.ResponseWriter, r *http.Request, typ string, id 
 	}
 	// format=clean: the prose without footnote markers, anchors and link targets
 	if ct, ok := out["content"].(string); ok && clean {
-		out["content"], out["format"] = cleanMarkup(ct), "clean"
+		if cleaner == nil {
+			cleaner = cleanMarkup
+		}
+		out["content"], out["format"] = cleaner(ct), "clean"
 	}
 	if fp, ok := out["file_path"].(string); ok {
 		if u := search.WebURLFromFilePath(fp); u != "" {

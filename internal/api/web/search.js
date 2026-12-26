@@ -563,13 +563,14 @@
         }
       }
 
+      const displaySnippet = r.excerpt || r.snippet;
       const card = el("article", { class: "card" }, [
         el("div", { class: "card-head" }, [
           el("span", { class: "pill", text: badge }),
           el("span", { class: "card-title", text: heading }),
         ]),
         metaParts.length ? el("div", { class: "card-meta", text: metaParts.join(" \u00b7 ") }) : null,
-        r.snippet ? el("p", { class: "card-body", text: r.snippet }) : null,
+        displaySnippet ? el("p", { class: "card-body", text: displaySnippet }) : null,
         links.length ? el("div", { class: "card-links" }, links) : null,
       ]);
       resultsEl.appendChild(card);
@@ -790,6 +791,7 @@
         }
       }
 
+      const displayText = r.excerpt || r.text;
       resultsEl.appendChild(
         el("article", { class: "card" }, [
           el("div", { class: "card-head" }, [
@@ -797,7 +799,7 @@
             el("span", { class: "card-title", text: heading }),
           ]),
           metaParts.length ? el("div", { class: "card-meta", text: metaParts.join(" \u00b7 ") }) : null,
-          r.text ? el("p", { class: "card-body", text: r.text }) : null,
+          displayText ? el("p", { class: "card-body", text: displayText }) : null,
           links.length ? el("div", { class: "card-links" }, links) : null,
         ])
       );

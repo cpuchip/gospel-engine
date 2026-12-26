@@ -199,14 +199,14 @@ func TestSearchPageEndToEndAgainstPostgres(t *testing.T) {
 	}
 	if err := d.Pool.QueryRow(ctx,
 		`INSERT INTO talks (year, month, speaker, title, content, file_path)
-		 VALUES (2024, '10', 'Elder Sample', 'Love Abiding', 'God loved the world and gave his Son.', 'eng/general-conference/2024/10/sample.md')
+		 VALUES (2024, '10', 'Elder Sample', 'Love Abiding', E'Of the Quorum of the Twelve Apostles\n\n![Elder Sample](https://www.churchofjesuschrist.org/imgs/sample)\n\nGod **loved** the world<sup>[1](#fn-1)</sup> and gave his Son.', 'eng/general-conference/2024/10/sample.md')
 		 RETURNING id`,
 	).Scan(&talkID); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Pool.QueryRow(ctx,
 		`INSERT INTO books (collection, section, title, content, file_path)
-		 VALUES ('lectures-on-faith', '1', 'Lecture 1', 'Faith is the first principle of revealed religion.', 'books/lectures-on-faith/1.md')
+		 VALUES ('lectures-on-faith', '1', 'Lecture 1', E'# Faith Defined\n\n## Lecture First\n\n<a id="1"></a>**1.** Faith is the first principle of revealed religion.', 'books/lectures-on-faith/1.md')
 		 RETURNING id`,
 	).Scan(&bookID); err != nil {
 		t.Fatal(err)
@@ -236,8 +236,8 @@ func TestSearchPageEndToEndAgainstPostgres(t *testing.T) {
 	}
 	if _, err := d.Pool.Exec(ctx,
 		`INSERT INTO graph_edges (src, dst, edge_type, reverse) VALUES
-		 ('v:nt/john/3:16', 't:1#0', 'talk_cite', true),
-		 ('t:1#0', 'v:nt/john/3:16', 'talk_cite', false)`,
+		 ('v:nt/john/3:16', 't:1#2', 'talk_cite', true),
+		 ('t:1#2', 'v:nt/john/3:16', 'talk_cite', false)`,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -368,12 +368,56 @@ func TestSearchPageEndToEndAgainstPostgres(t *testing.T) {
 	if webURL, _ := verses[0].(map[string]any)["web_url"].(string); !strings.HasPrefix(webURL, "https://www.churchofjesuschrist.org/") {
 		t.Errorf("get verse web_url = %q", webURL)
 	}
-	// Book full text with format=clean.
+	// /search/api/search returns clean excerpt (no raw markdown/images/anchors),
+	// while /api/search keeps raw snippet byte-for-byte unchanged with no excerpt.
+	code, pageBookSearch, _ := apiCall("/search/api/search?q=principle&mode=keyword&sources=books")
+	if code != 200 {
+		t.Fatalf("/search/api/search books: %d", code)
+	}
+	pRes, _ := pageBookSearch["results"].([]any)
+	if len(pRes) != 1 {
+		t.Fatalf("/search/api/search books count = %d", len(pRes))
+	}
+	pHit := pRes[0].(map[string]any)
+	pExcerpt, _ := pHit["excerpt"].(string)
+	if !strings.Contains(pExcerpt, "Faith is the first principle") || strings.Contains(pExcerpt, "<a id=") || strings.Contains(pExcerpt, "**") || strings.Contains(pExcerpt, "# Faith") {
+		t.Errorf("/search/api/search book excerpt not clean: %q", pExcerpt)
+	}
+	reqRawAPI, _ := http.NewRequest(http.MethodGet, site.URL+"/api/search?q=principle&mode=keyword&sources=books", nil)
+	reqRawAPI.Header.Set("Authorization", "Bearer "+rawKey)
+	respRawAPI, err := http.DefaultClient.Do(reqRawAPI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawAPIBody, _ := io.ReadAll(respRawAPI.Body)
+	respRawAPI.Body.Close()
+	var rawAPIData map[string]any
+	_ = json.Unmarshal(rawAPIBody, &rawAPIData)
+	rawHits, _ := rawAPIData["results"].([]any)
+	if len(rawHits) != 1 {
+		t.Fatalf("/api/search books count = %d", len(rawHits))
+	}
+	rawHit := rawHits[0].(map[string]any)
+	if _, hasExcerpt := rawHit["excerpt"]; hasExcerpt {
+		t.Errorf("/api/search must not add excerpt field")
+	}
+	rawSnippet, _ := rawHit["snippet"].(string)
+	if !strings.Contains(rawSnippet, "# Faith Defined") || !strings.Contains(rawSnippet, "<a id=\"1\"></a>") {
+		t.Errorf("/api/search snippet changed from raw corpus text: %q", rawSnippet)
+	}
+	if pHit["snippet"] != rawSnippet {
+		t.Errorf("snippet field drifted between /api/search and /search/api/search")
+	}
+
+	// Book full text with format=clean on /search/api/get strips headings/anchors/stars.
 	code, data, _ = apiCall("/search/api/get?type=books&id=1&format=clean")
 	if code != 200 || data["format"] != "clean" {
 		t.Fatalf("get book clean: %d %v", code, data)
 	}
-	// Related includes web_url.
+	if ct, _ := data["content"].(string); strings.Contains(ct, "# Faith") || strings.Contains(ct, "**") || strings.Contains(ct, "<a id=") {
+		t.Errorf("/search/api/get book clean left markup: %q", ct)
+	}
+	// Related on /search/api/related includes clean excerpt without image markup.
 	code, data, _ = apiCall("/search/api/related?reference=John+3:16")
 	if code != 200 {
 		t.Fatalf("related: %d", code)
@@ -382,8 +426,29 @@ func TestSearchPageEndToEndAgainstPostgres(t *testing.T) {
 	if len(relItems) != 1 {
 		t.Fatalf("related count = %d", len(relItems))
 	}
-	if webURL, _ := relItems[0].(map[string]any)["web_url"].(string); !strings.HasPrefix(webURL, "https://www.churchofjesuschrist.org/") {
+	relMap := relItems[0].(map[string]any)
+	if webURL, _ := relMap["web_url"].(string); !strings.HasPrefix(webURL, "https://www.churchofjesuschrist.org/") {
 		t.Errorf("related talk web_url = %q", webURL)
+	}
+	if relExcerpt, _ := relMap["excerpt"].(string); !strings.Contains(relExcerpt, "God loved the world") || strings.Contains(relExcerpt, "**") || strings.Contains(relExcerpt, "<sup>") {
+		t.Errorf("/search/api/related excerpt not clean: %q", relExcerpt)
+	}
+	// /api/related must stay byte-for-byte unchanged (no excerpt field).
+	reqRawRel, _ := http.NewRequest(http.MethodGet, site.URL+"/api/related?reference=John+3:16", nil)
+	reqRawRel.Header.Set("Authorization", "Bearer "+rawKey)
+	respRawRel, err := http.DefaultClient.Do(reqRawRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawRelBytes, _ := io.ReadAll(respRawRel.Body)
+	respRawRel.Body.Close()
+	var rawRelData map[string]any
+	_ = json.Unmarshal(rawRelBytes, &rawRelData)
+	rawRelItems, _ := rawRelData["results"].([]any)
+	if len(rawRelItems) == 1 {
+		if _, hasEx := rawRelItems[0].(map[string]any)["excerpt"]; hasEx {
+			t.Errorf("/api/related must not add excerpt field")
+		}
 	}
 	// Citations via fake BYU server.
 	code, data, _ = apiCall("/search/api/citations?reference=John+3:16")

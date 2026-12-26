@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"github.com/cpuchip/gospel-engine/internal/ratelimit"
+	"github.com/cpuchip/gospel-engine/internal/search"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -46,14 +47,74 @@ func (s *Server) mountSearchPage(r chi.Router) {
 	r.Group(func(g chi.Router) {
 		g.Use(s.sessionAPIMiddleware)
 		g.Get("/search/api/filters", s.handleFilters)
-		g.Get("/search/api/search", s.handleSearch)
-		g.Get("/search/api/get", s.handleGet)
-		g.Get("/search/api/related", s.handleRelated)
+		g.Get("/search/api/search", s.handleSearchPageSearch)
+		g.Get("/search/api/get", s.handleSearchPageGet)
+		g.Get("/search/api/related", s.handleSearchPageRelated)
 		g.Get("/search/api/citations", s.handleCitations)
 		g.Get("/search/api/strongs/define", s.handleStrongsDefine)
 		g.Get("/search/api/strongs/search", s.handleStrongsSearch)
 		g.Get("/search/api/strongs/verse", s.handleStrongsVerse)
 	})
+}
+
+type searchPageResult struct {
+	search.Result
+	Excerpt string `json:"excerpt,omitempty"`
+}
+
+// handleSearchPageSearch serves /search/api/search: identical search ranking
+// and raw snippet to /api/search, plus a cleaned ~300-rune excerpt built from
+// the full text of the returned hits (leaving /api/search byte-for-byte intact).
+func (s *Server) handleSearchPageSearch(w http.ResponseWriter, r *http.Request) {
+	q, mode, results, ok := s.runSearchQuery(w, r)
+	if !ok {
+		return
+	}
+	idsByType := map[string][]int64{}
+	seen := map[string]map[int64]bool{}
+	for _, res := range results {
+		if res.SourceType == "scriptures" || res.SourceID == 0 {
+			continue
+		}
+		if seen[res.SourceType] == nil {
+			seen[res.SourceType] = map[int64]bool{}
+		}
+		if !seen[res.SourceType][res.SourceID] {
+			seen[res.SourceType][res.SourceID] = true
+			idsByType[res.SourceType] = append(idsByType[res.SourceType], res.SourceID)
+		}
+	}
+	fullTexts := s.fetchFullTexts(r.Context(), idsByType)
+
+	out := make([]searchPageResult, len(results))
+	for i, res := range results {
+		item := searchPageResult{Result: res}
+		if res.SourceType == "scriptures" {
+			item.Excerpt = res.Snippet
+		} else if full := fullTexts[res.SourceType][res.SourceID]; full != "" {
+			item.Excerpt = makeExcerpt(full, q, 300)
+		} else {
+			item.Excerpt = makeExcerpt(res.Snippet, q, 300)
+		}
+		out[i] = item
+	}
+	resp := map[string]any{
+		"query":   q,
+		"mode":    string(mode),
+		"results": out,
+	}
+	if mode == search.ModeHybrid && !s.Searcher.SemanticEnabled() {
+		resp["semantic_unavailable"] = true
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleSearchPageGet(w http.ResponseWriter, r *http.Request) {
+	s.serveGet(w, r, cleanDisplayProse)
+}
+
+func (s *Server) handleSearchPageRelated(w http.ResponseWriter, r *http.Request) {
+	s.serveRelated(w, r, true)
 }
 
 func (s *Server) handleSearchPage(w http.ResponseWriter, r *http.Request) {
