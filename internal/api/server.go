@@ -185,16 +185,16 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	var fromYear, toYear int
 	if raw := strings.TrimSpace(r.URL.Query().Get("from_year")); raw != "" {
 		v, err := strconv.Atoi(raw)
-		if err != nil || v <= 0 {
-			http.Error(w, fmt.Sprintf("invalid from_year %q: must be a positive year", raw), http.StatusBadRequest)
+		if err != nil || v <= 0 || v > 9999 {
+			http.Error(w, fmt.Sprintf("invalid from_year %q: must be a year between 1 and 9999", raw), http.StatusBadRequest)
 			return
 		}
 		fromYear = v
 	}
 	if raw := strings.TrimSpace(r.URL.Query().Get("to_year")); raw != "" {
 		v, err := strconv.Atoi(raw)
-		if err != nil || v <= 0 {
-			http.Error(w, fmt.Sprintf("invalid to_year %q: must be a positive year", raw), http.StatusBadRequest)
+		if err != nil || v <= 0 || v > 9999 {
+			http.Error(w, fmt.Sprintf("invalid to_year %q: must be a year between 1 and 9999", raw), http.StatusBadRequest)
 			return
 		}
 		toYear = v

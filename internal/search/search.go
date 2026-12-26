@@ -39,6 +39,12 @@ const (
 // allSources is every source a caller may ask for; an empty Sources means all.
 var allSources = []Source{SourceScriptures, SourceTalks, SourceManuals, SourceBooks, SourceStudyAids}
 
+// wideTalkYearThreshold is the matching-talk count above which a year-only
+// semantic search switches from exact bitmap+distance scan to EXISTS +
+// hnsw.iterative_scan (with fallback to exact scan if fewer than Limit rows
+// come back). Package var so unit tests can lower it and exercise both paths.
+var wideTalkYearThreshold = 800
+
 // Result is a single search hit.
 type Result struct {
 	SourceType string  `json:"source_type"`
@@ -556,6 +562,12 @@ func (s *Searcher) nearestResolved(ctx context.Context, vec pgvector.Vector, opt
 	}
 	defer tx.Rollback(ctx)
 
+	// Turning off single-row index scans forces the planner away from HNSW onto
+	// the filtered bitmap scan over idx_embeddings_source so selective slices
+	// (Alma, BoFM, OT, Topical Guide, Enos) return full results instead of 0
+	// from an exhausted HNSW candidate list. Guarded by TestRealScaleSpeed
+	// (-tags=realscale): flipping this to on makes Alma, BoFM, OT, and Topical
+	// Guide return 0 results there.
 	if _, err := tx.Exec(ctx, `SET LOCAL enable_indexscan = off`); err != nil {
 		return nil, fmt.Errorf("embedding filtered scan: %w", err)
 	}
@@ -606,8 +618,10 @@ func (s *Searcher) nearestResolved(ctx context.Context, vec pgvector.Vector, opt
 		// A wide year-only range (e.g. 1971..2026) can cover >100k talk
 		// paragraphs (>25% of embeddings), where exact scan takes >1s while
 		// HNSW iterative scan answers in tens of ms. Check the cheap indexed
-		// talk count first; if iterative scan ever falls short of Limit, fall
-		// back to the exact scan so recall never drops.
+		// talk count first; if iterative scan returns fewer than Limit rows,
+		// fall back to the exact scan so the filter never comes up short (a
+		// full Limit from the approximate index scan can still differ slightly
+		// from an exact scan).
 		usedFast := false
 		if opt.Speaker == "" && (opt.FromYear > 0 || opt.ToYear > 0) {
 			var talkCount int
@@ -615,7 +629,7 @@ func (s *Searcher) nearestResolved(ctx context.Context, vec pgvector.Vector, opt
 				SELECT COUNT(*) FROM talks
 				WHERE ($1 = 0 OR year >= $1)
 				  AND ($2 = 0 OR year <= $2)
-			`, opt.FromYear, opt.ToYear).Scan(&talkCount); err == nil && talkCount > 800 {
+			`, opt.FromYear, opt.ToYear).Scan(&talkCount); err == nil && talkCount > wideTalkYearThreshold {
 				if _, err := tx.Exec(ctx, `SET LOCAL enable_indexscan = on`); err != nil {
 					return nil, fmt.Errorf("embedding talks fast scan toggle: %w", err)
 				}

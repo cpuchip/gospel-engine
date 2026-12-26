@@ -399,10 +399,13 @@ func TestSearchFiltersAllModes(t *testing.T) {
 	}{
 		{"unknown volume", Options{Query: "grace", Mode: ModeKeyword, Volume: "Apocrypha"}, "Old Testament (ot)"},
 		{"unknown book", Options{Query: "grace", Mode: ModeKeyword, Book: "Narnia"}, "Alma"},
+		{"unindexed book Official Declaration", Options{Query: "grace", Mode: ModeKeyword, Book: "Official Declaration"}, "not in this library"},
 		{"mismatched volume+book", Options{Query: "grace", Mode: ModeKeyword, Volume: "Old Testament", Book: "Alma"}, "Book of Mormon"},
 		{"unknown collection", Options{Query: "grace", Mode: ModeKeyword, Collection: "no-such-coll"}, "general-handbook"},
 		{"collection in wrong source", Options{Query: "grace", Mode: ModeKeyword, Sources: []Source{SourceManuals}, Collection: "lecture-on-faith"}, "general-handbook"},
 		{"from_year > to_year", Options{Query: "grace", Mode: ModeKeyword, FromYear: 2025, ToYear: 2020}, "less than or equal"},
+		{"from_year huge overflow", Options{Query: "grace", Mode: ModeKeyword, FromYear: 99999999999}, "1 and 9999"},
+		{"all unknown sources", Options{Query: "grace", Mode: ModeKeyword, Sources: []Source{"study-aids"}}, "valid sources"},
 		{"conflicting book and year", Options{Query: "grace", Mode: ModeKeyword, Book: "Alma", FromYear: 2020}, "conflicting filters"},
 		{"book with sources=talks", Options{Query: "grace", Mode: ModeKeyword, Sources: []Source{SourceTalks}, Book: "Alma"}, "scriptures"},
 		{"year with sources=scriptures", Options{Query: "grace", Mode: ModeKeyword, Sources: []Source{SourceScriptures}, FromYear: 2020}, "talks"},
@@ -452,5 +455,126 @@ func TestSearchFiltersAllModes(t *testing.T) {
 	if len(cat.Collections.Manuals) != 2 || len(cat.Collections.Books) != 2 || len(cat.Collections.StudyAids) != 2 {
 		t.Errorf("Filters collections counts = %d/%d/%d, want 2/2/2",
 			len(cat.Collections.Manuals), len(cat.Collections.Books), len(cat.Collections.StudyAids))
+	}
+
+	// 9. Unknown book error must NOT list books absent from the DB (e.g. Official Declaration).
+	_, err = s.Search(ctx, Options{Query: "grace", Mode: ModeKeyword, Book: "Narnia"})
+	if err == nil || strings.Contains(err.Error(), "Official Declaration") {
+		t.Errorf("unknown book error should omit unindexed books; got %v", err)
+	}
+}
+
+// TestWideTalkYearFastPath lowers wideTalkYearThreshold so the EXISTS +
+// hnsw.iterative_scan fast path runs on the test DB and verifies BOTH from_year
+// and to_year bounds are enforced (as well as exact fallback when < Limit).
+func TestWideTalkYearFastPath(t *testing.T) {
+	dsn := testdb.URL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	d, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = d.Pool.Exec(context.Background(), `TRUNCATE scriptures, talks, manuals, books, study_aids, embeddings RESTART IDENTITY`)
+		d.Close()
+	}()
+	seedFilterCorpus(t, ctx, d)
+
+	orig := wideTalkYearThreshold
+	wideTalkYearThreshold = 1
+	defer func() { wideTalkYearThreshold = orig }()
+
+	s := NewSearcher(d, fakeEmbedServer(t), true, time.Minute, "both", "")
+
+	// Fast path hits Limit=2 cleanly inside 1995..2016 (distractors at 2000 + 2015 talk; excludes 1985, 2022, 2025).
+	res, err := s.Search(ctx, Options{Query: "devotion", Mode: ModeSemantic, FromYear: 1995, ToYear: 2016, Limit: 2})
+	if err != nil {
+		t.Fatalf("wide fast path 1995..2016: %v", err)
+	}
+	if len(res) != 2 {
+		t.Fatalf("wide fast path 1995..2016: got %d, want 2", len(res))
+	}
+	for _, r := range res {
+		if r.Year < 1995 || r.Year > 2016 {
+			t.Errorf("wide fast path returned out-of-range year %d (%+v)", r.Year, r)
+		}
+	}
+
+	// Upper bound strictly enforced: 2015..2022 excludes 2025 (which has closer vector w=0.45 than 2022 w=0.50 and 2015 w=0.55).
+	res, err = s.Search(ctx, Options{Query: "covenant grace", Mode: ModeSemantic, FromYear: 2015, ToYear: 2022, Limit: 2})
+	if err != nil {
+		t.Fatalf("wide fast path 2015..2022: %v", err)
+	}
+	if len(res) != 2 {
+		t.Fatalf("wide fast path 2015..2022: got %d, want 2", len(res))
+	}
+	for _, r := range res {
+		if r.Year < 2015 || r.Year > 2022 {
+			t.Errorf("wide fast path upper bound leaked year %d (%+v)", r.Year, r)
+		}
+	}
+
+	// Lower bound strictly enforced: 2022..2025 excludes 2000 distractors (w=0.05) and 2015 (w=0.55).
+	res, err = s.Search(ctx, Options{Query: "covenant grace", Mode: ModeSemantic, FromYear: 2022, ToYear: 2025, Limit: 2})
+	if err != nil {
+		t.Fatalf("wide fast path 2022..2025: %v", err)
+	}
+	if len(res) != 2 {
+		t.Fatalf("wide fast path 2022..2025: got %d, want 2", len(res))
+	}
+	for _, r := range res {
+		if r.Year < 2022 || r.Year > 2025 {
+			t.Errorf("wide fast path lower bound leaked year %d (%+v)", r.Year, r)
+		}
+	}
+}
+
+// TestUnknownCollectionCompactOnManyManuals ensures a wrong collection name
+// does not dump 150+ manual slugs into the error, instead returning the closest
+// suggestions plus a pointer to /api/filters and gospel_list(type="filters").
+func TestUnknownCollectionCompactOnManyManuals(t *testing.T) {
+	dsn := testdb.URL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	d, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = d.Pool.Exec(context.Background(), `TRUNCATE manuals RESTART IDENTITY`)
+		d.Close()
+	}()
+	if _, err := d.Pool.Exec(ctx, `TRUNCATE manuals RESTART IDENTITY`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Pool.Exec(ctx, `
+		INSERT INTO manuals (content_type, collection_id, title, content, file_path)
+		SELECT 'manual', 'manual-topic-' || lpad(g::text, 3, '0'), 'T', 'body', 'eng/manual/m/' || g || '.md'
+		FROM generate_series(1, 40) g
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Pool.Exec(ctx, `
+		INSERT INTO manuals (content_type, collection_id, title, content, file_path)
+		VALUES ('manual', 'general-handbook', 'H', 'body', 'eng/manual/general-handbook/1.md')
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewSearcher(d, nil, false, time.Minute, "both", "")
+	_, err = s.Search(ctx, Options{Query: "body", Mode: ModeKeyword, Sources: []Source{SourceManuals}, Collection: "handbook"})
+	var fe *InvalidFilterError
+	if !errors.As(err, &fe) {
+		t.Fatalf("err = %v, want *InvalidFilterError", err)
+	}
+	if !strings.Contains(fe.Error(), "general-handbook") {
+		t.Errorf("error missing closest match general-handbook: %s", fe.Error())
+	}
+	if !strings.Contains(fe.Error(), "/api/filters") || !strings.Contains(fe.Error(), "41") {
+		t.Errorf("error missing /api/filters pointer or total count 41: %s", fe.Error())
+	}
+	if len(fe.Error()) > 600 {
+		t.Errorf("error too long (%d bytes), want compact suggestions: %s", len(fe.Error()), fe.Error())
 	}
 }

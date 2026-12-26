@@ -16,9 +16,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -84,6 +86,36 @@ func readOnlyAnnotations() mcp.ToolOption {
 	}
 }
 
+// rawArgString extracts an optional parameter as text without silently dropping
+// malformed values (e.g. "1990s", 1990.5, or 0 for a year parameter), so
+// /api/search validates and returns a 400 naming the parameter instead of
+// treating it as unset.
+func rawArgString(args map[string]any, key string) (string, bool) {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return "", false
+	}
+	switch x := v.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return "", false
+		}
+		return s, true
+	case float64:
+		if !math.IsNaN(x) && !math.IsInf(x, 0) && math.Trunc(x) == x && x >= -1e15 && x <= 1e15 {
+			return strconv.FormatInt(int64(x), 10), true
+		}
+		return strconv.FormatFloat(x, 'f', -1, 64), true
+	case int:
+		return strconv.Itoa(x), true
+	case int64:
+		return strconv.FormatInt(x, 10), true
+	default:
+		return fmt.Sprint(x), true
+	}
+}
+
 func (s *Server) register() {
 	// --- gospel_search -------------------------------------------------
 	s.mcp.AddTool(
@@ -131,11 +163,12 @@ func (s *Server) register() {
 			if collection := strings.TrimSpace(req.GetString("collection", "")); collection != "" {
 				q.Set("collection", collection)
 			}
-			if fromYear := req.GetInt("from_year", 0); fromYear != 0 {
-				q.Set("from_year", fmt.Sprint(fromYear))
+			argsMap := req.GetArguments()
+			if fromYear, ok := rawArgString(argsMap, "from_year"); ok {
+				q.Set("from_year", fromYear)
 			}
-			if toYear := req.GetInt("to_year", 0); toYear != 0 {
-				q.Set("to_year", fmt.Sprint(toYear))
+			if toYear, ok := rawArgString(argsMap, "to_year"); ok {
+				q.Set("to_year", toYear)
 			}
 			body, err := s.callAPI(ctx, "/api/search?"+q.Encode())
 			if err != nil {

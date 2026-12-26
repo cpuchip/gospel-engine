@@ -437,17 +437,25 @@ func (s *Searcher) resolveOptions(ctx context.Context, opt Options) (resolvedOpt
 	}
 
 	// Validate explicit sources if given.
+	// Back-compat with existing callers: if at least one known source is named,
+	// ignore unknown source words (e.g. sources=talks,study-aids still searches
+	// talks). Only reject when every named source is unknown.
 	var explicitSources []Source
+	var unknownSources []string
 	seenSrc := map[Source]bool{}
 	for _, src := range opt.Sources {
 		if !isValidSource(src) {
-			return resolvedOptions{}, &InvalidFilterError{
-				Msg: fmt.Sprintf("unknown source %q; valid sources: scriptures, talks, manuals, books, study_aids", src),
-			}
+			unknownSources = append(unknownSources, string(src))
+			continue
 		}
 		if !seenSrc[src] {
 			seenSrc[src] = true
 			explicitSources = append(explicitSources, src)
+		}
+	}
+	if len(opt.Sources) > 0 && len(explicitSources) == 0 {
+		return resolvedOptions{}, &InvalidFilterError{
+			Msg: fmt.Sprintf("unknown source %q; valid sources: scriptures, talks, manuals, books, study_aids", strings.Join(unknownSources, ", ")),
 		}
 	}
 
@@ -455,11 +463,11 @@ func (s *Searcher) resolveOptions(ctx context.Context, opt Options) (resolvedOpt
 	rawBook := strings.TrimSpace(opt.Book)
 	rawColl := strings.TrimSpace(opt.Collection)
 
-	if r.FromYear < 0 {
-		return resolvedOptions{}, &InvalidFilterError{Msg: fmt.Sprintf("invalid from_year %d: must be positive", r.FromYear)}
+	if r.FromYear < 0 || r.FromYear > 9999 {
+		return resolvedOptions{}, &InvalidFilterError{Msg: fmt.Sprintf("invalid from_year %d: must be a year between 1 and 9999", r.FromYear)}
 	}
-	if r.ToYear < 0 {
-		return resolvedOptions{}, &InvalidFilterError{Msg: fmt.Sprintf("invalid to_year %d: must be positive", r.ToYear)}
+	if r.ToYear < 0 || r.ToYear > 9999 {
+		return resolvedOptions{}, &InvalidFilterError{Msg: fmt.Sprintf("invalid to_year %d: must be a year between 1 and 9999", r.ToYear)}
 	}
 	if r.FromYear > 0 && r.ToYear > 0 && r.FromYear > r.ToYear {
 		return resolvedOptions{}, &InvalidFilterError{
@@ -479,25 +487,49 @@ func (s *Searcher) resolveOptions(ctx context.Context, opt Options) (resolvedOpt
 	if rawBook != "" {
 		slug, ok := NormalizeBook(rawBook)
 		if !ok {
+			avail, err := s.availableBooksText(ctx, r.Volume)
+			if err != nil {
+				return resolvedOptions{}, err
+			}
 			return resolvedOptions{}, &InvalidFilterError{
-				Msg: fmt.Sprintf("unknown book %q; valid books: %s", rawBook, ValidBooksText(r.Volume)),
+				Msg: fmt.Sprintf("unknown book %q; valid books: %s", rawBook, avail),
 			}
 		}
 		r.Book = slug
 	}
 	if r.Volume != "" && r.Book != "" {
 		if bv := BookVolume(r.Book); bv != "" && bv != r.Volume {
+			avail, err := s.availableBooksText(ctx, r.Volume)
+			if err != nil {
+				return resolvedOptions{}, err
+			}
 			return resolvedOptions{}, &InvalidFilterError{
 				Msg: fmt.Sprintf("book %q belongs to %s (%s), not %s (%s); books in %s: %s",
 					BookDisplayName(r.Book), VolumeDisplayName(bv), bv,
 					VolumeDisplayName(r.Volume), r.Volume,
-					VolumeDisplayName(r.Volume), ValidBooksText(r.Volume)),
+					VolumeDisplayName(r.Volume), avail),
+			}
+		}
+	}
+	if r.Book != "" {
+		exists, err := s.bookExistsInDB(ctx, r.Volume, r.Book)
+		if err != nil {
+			return resolvedOptions{}, err
+		}
+		if !exists {
+			avail, err := s.availableBooksText(ctx, r.Volume)
+			if err != nil {
+				return resolvedOptions{}, err
+			}
+			return resolvedOptions{}, &InvalidFilterError{
+				Msg: fmt.Sprintf("book %q is not in this library; available books: %s", BookDisplayName(r.Book), avail),
 			}
 		}
 	}
 
 	hasScripture := r.Volume != "" || r.Book != ""
-	hasTalk := r.Speaker != "" || r.FromYear > 0 || r.ToYear > 0
+	hasTalkYear := r.FromYear > 0 || r.ToYear > 0
+	hasTalk := r.Speaker != "" || hasTalkYear
 	hasColl := rawColl != ""
 
 	kinds := 0
@@ -539,9 +571,12 @@ func (s *Searcher) resolveOptions(ctx context.Context, opt Options) (resolvedOpt
 	}
 
 	if hasTalk {
-		if len(explicitSources) > 0 && !seenSrc[SourceTalks] {
+		// speaker alone is a pre-existing parameter whose established behavior
+		// overrides sources to talks even when sources lacked talks. New year
+		// filters fail closed when sources explicitly excludes talks.
+		if hasTalkYear && len(explicitSources) > 0 && !seenSrc[SourceTalks] {
 			return resolvedOptions{}, &InvalidFilterError{
-				Msg: "speaker, from_year, and to_year filters apply only to talks",
+				Msg: "from_year and to_year filters apply only to talks",
 			}
 		}
 		r.Sources = []Source{SourceTalks}
@@ -571,9 +606,135 @@ func (s *Searcher) resolveOptions(ctx context.Context, opt Options) (resolvedOpt
 	return r, nil
 }
 
+// bookExistsInDB reports whether the given book slug has at least one row in
+// scriptures (scoped to volumeSlug when non-empty).
+func (s *Searcher) bookExistsInDB(ctx context.Context, volumeSlug, bookSlug string) (bool, error) {
+	var exists bool
+	err := s.DB.Pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM scriptures
+			WHERE book = $1 AND ($2 = '' OR volume = $2)
+		)
+	`, bookSlug, volumeSlug).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("check book in library: %w", err)
+	}
+	return exists, nil
+}
+
+// availableBooksText lists the books actually present in the database (ordered
+// canonically), falling back to the static canonical list only if scriptures is
+// empty.
+func (s *Searcher) availableBooksText(ctx context.Context, volumeSlug string) (string, error) {
+	rows, err := s.DB.Pool.Query(ctx, `
+		SELECT DISTINCT volume, book FROM scriptures
+		WHERE ($1 = '' OR volume = $1)
+	`, volumeSlug)
+	if err != nil {
+		return "", fmt.Errorf("list books: %w", err)
+	}
+	present := map[string]map[string]bool{}
+	for rows.Next() {
+		var v, b string
+		if err := rows.Scan(&v, &b); err != nil {
+			rows.Close()
+			return "", fmt.Errorf("scan books: %w", err)
+		}
+		if present[v] == nil {
+			present[v] = map[string]bool{}
+		}
+		present[v][b] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("list books: %w", err)
+	}
+	if len(present) == 0 {
+		return ValidBooksText(volumeSlug), nil
+	}
+	if volumeSlug != "" {
+		if vdef, ok := volumeBySlug[volumeSlug]; ok {
+			var names []string
+			for _, bdef := range vdef.books {
+				if present[volumeSlug][bdef.slug] {
+					names = append(names, bdef.name)
+				}
+			}
+			if len(names) > 0 {
+				return strings.Join(names, ", "), nil
+			}
+		}
+	}
+	var groups []string
+	for _, vdef := range canonicalVolumes {
+		bmap := present[vdef.slug]
+		if len(bmap) == 0 {
+			continue
+		}
+		var names []string
+		for _, bdef := range vdef.books {
+			if bmap[bdef.slug] {
+				names = append(names, bdef.name)
+			}
+		}
+		if len(names) > 0 {
+			groups = append(groups, fmt.Sprintf("%s: %s", vdef.name, strings.Join(names, ", ")))
+		}
+	}
+	if len(groups) == 0 {
+		return ValidBooksText(volumeSlug), nil
+	}
+	return strings.Join(groups, "; "), nil
+}
+
+// closestNames picks up to maxN names closest to query (substring / token /
+// common-prefix overlap), falling back to alphabetical order.
+func closestNames(query string, names []string, maxN int) []string {
+	if len(names) <= maxN {
+		return names
+	}
+	ql := strings.ToLower(strings.TrimSpace(query))
+	qTokens := strings.Fields(namePunct.Replace(ql))
+	type scored struct {
+		name  string
+		score int
+	}
+	items := make([]scored, 0, len(names))
+	for _, n := range names {
+		nl := strings.ToLower(n)
+		sc := 0
+		if ql != "" {
+			if strings.Contains(nl, ql) || strings.Contains(ql, nl) {
+				sc += 100
+			}
+			for _, tok := range qTokens {
+				if len(tok) >= 2 && strings.Contains(nl, tok) {
+					sc += 20
+				}
+			}
+			for i := 0; i < len(ql) && i < len(nl) && ql[i] == nl[i]; i++ {
+				sc += 2
+			}
+		}
+		items = append(items, scored{name: n, score: sc})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].score != items[j].score {
+			return items[i].score > items[j].score
+		}
+		return items[i].name < items[j].name
+	})
+	out := make([]string, maxN)
+	for i := 0; i < maxN; i++ {
+		out[i] = items[i].name
+	}
+	return out
+}
+
 // resolveCollection validates rawColl against the live distinct collections of
 // the eligible source tables (manuals, books, study_aids). On an unknown name
-// it returns *InvalidFilterError listing the names that exist.
+// it returns *InvalidFilterError listing valid names (or closest matches +
+// pointer to /api/filters when the manuals list is large).
 func (s *Searcher) resolveCollection(ctx context.Context, rawColl string, eligible []Source, r *resolvedOptions) error {
 	wantLower := strings.ToLower(rawColl)
 	aidNorm, aidNormOK := NormalizeStudyAid(rawColl)
@@ -594,14 +755,19 @@ func (s *Searcher) resolveCollection(ctx context.Context, rawColl string, eligib
 			}
 			for rows.Next() {
 				var c string
-				if err := rows.Scan(&c); err == nil {
-					manualNames = append(manualNames, c)
-					if strings.ToLower(c) == wantLower {
-						r.ManualColl = c
-					}
+				if err := rows.Scan(&c); err != nil {
+					rows.Close()
+					return fmt.Errorf("scan manual collections: %w", err)
+				}
+				manualNames = append(manualNames, c)
+				if strings.ToLower(c) == wantLower {
+					r.ManualColl = c
 				}
 			}
 			rows.Close()
+			if err := rows.Err(); err != nil {
+				return fmt.Errorf("list manual collections: %w", err)
+			}
 			if r.ManualColl != "" {
 				matchedSources = append(matchedSources, SourceManuals)
 			}
@@ -612,14 +778,19 @@ func (s *Searcher) resolveCollection(ctx context.Context, rawColl string, eligib
 			}
 			for rows.Next() {
 				var c string
-				if err := rows.Scan(&c); err == nil {
-					bookNames = append(bookNames, c)
-					if strings.ToLower(c) == wantLower {
-						r.BookColl = c
-					}
+				if err := rows.Scan(&c); err != nil {
+					rows.Close()
+					return fmt.Errorf("scan book collections: %w", err)
+				}
+				bookNames = append(bookNames, c)
+				if strings.ToLower(c) == wantLower {
+					r.BookColl = c
 				}
 			}
 			rows.Close()
+			if err := rows.Err(); err != nil {
+				return fmt.Errorf("list book collections: %w", err)
+			}
 			if r.BookColl != "" {
 				matchedSources = append(matchedSources, SourceBooks)
 			}
@@ -630,14 +801,19 @@ func (s *Searcher) resolveCollection(ctx context.Context, rawColl string, eligib
 			}
 			for rows.Next() {
 				var a string
-				if err := rows.Scan(&a); err == nil {
-					aidNames = append(aidNames, a)
-					if strings.ToLower(a) == wantLower || (aidNormOK && a == aidNorm) {
-						r.AidType = a
-					}
+				if err := rows.Scan(&a); err != nil {
+					rows.Close()
+					return fmt.Errorf("scan study_aid types: %w", err)
+				}
+				aidNames = append(aidNames, a)
+				if strings.ToLower(a) == wantLower || (aidNormOK && a == aidNorm) {
+					r.AidType = a
 				}
 			}
 			rows.Close()
+			if err := rows.Err(); err != nil {
+				return fmt.Errorf("list study_aid types: %w", err)
+			}
 			if r.AidType != "" {
 				matchedSources = append(matchedSources, SourceStudyAids)
 			}
@@ -660,8 +836,17 @@ func (s *Searcher) resolveCollection(ctx context.Context, rawColl string, eligib
 		}
 		sections = append(sections, "study_aids: "+strings.Join(pretty, ", "))
 	}
+	const maxManualSuggestions = 10
 	if len(manualNames) > 0 {
-		sections = append(sections, "manuals: "+strings.Join(manualNames, ", "))
+		if len(manualNames) <= maxManualSuggestions {
+			sections = append(sections, "manuals: "+strings.Join(manualNames, ", "))
+		} else {
+			near := closestNames(rawColl, manualNames, maxManualSuggestions)
+			sections = append(sections, fmt.Sprintf(
+				"manuals (closest of %d; call /api/filters or gospel_list(type=\"filters\") for all): %s",
+				len(manualNames), strings.Join(near, ", "),
+			))
+		}
 	}
 	if len(sections) == 0 {
 		return &InvalidFilterError{Msg: fmt.Sprintf("unknown collection %q; no collections are indexed for the selected sources", rawColl)}
@@ -774,6 +959,9 @@ func (s *Searcher) Filters(ctx context.Context) (*FilterCatalog, error) {
 		cat.Collections.Manuals = append(cat.Collections.Manuals, CollectionInfo{Slug: c, Entries: n})
 	}
 	mrows.Close()
+	if err := mrows.Err(); err != nil {
+		return nil, fmt.Errorf("filters manuals: %w", err)
+	}
 
 	// Books collections.
 	brows, err := s.DB.Pool.Query(ctx, `SELECT collection, COUNT(*) FROM books GROUP BY collection ORDER BY collection`)
@@ -791,6 +979,9 @@ func (s *Searcher) Filters(ctx context.Context) (*FilterCatalog, error) {
 		cat.Collections.Books = append(cat.Collections.Books, CollectionInfo{Slug: c, Entries: n})
 	}
 	brows.Close()
+	if err := brows.Err(); err != nil {
+		return nil, fmt.Errorf("filters books: %w", err)
+	}
 
 	// Study aids.
 	arows, err := s.DB.Pool.Query(ctx, `SELECT aid_type, COUNT(*) FROM study_aids GROUP BY aid_type ORDER BY aid_type`)
@@ -810,6 +1001,9 @@ func (s *Searcher) Filters(ctx context.Context) (*FilterCatalog, error) {
 		})
 	}
 	arows.Close()
+	if err := arows.Err(); err != nil {
+		return nil, fmt.Errorf("filters study_aids: %w", err)
+	}
 
 	return cat, nil
 }

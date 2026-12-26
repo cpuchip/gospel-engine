@@ -162,18 +162,20 @@ func (c *client) dispatchTool(name string, args json.RawMessage) (string, error)
 	switch name {
 	case "gospel_search":
 		var a struct {
-			Query      string   `json:"query"`
-			Mode       string   `json:"mode"`
-			Sources    []string `json:"sources"`
-			Limit      int      `json:"limit"`
-			Speaker    string   `json:"speaker"`
-			Volume     string   `json:"volume"`
-			Book       string   `json:"book"`
-			Collection string   `json:"collection"`
-			FromYear   int      `json:"from_year"`
-			ToYear     int      `json:"to_year"`
+			Query      string          `json:"query"`
+			Mode       string          `json:"mode"`
+			Sources    []string        `json:"sources"`
+			Limit      int             `json:"limit"`
+			Speaker    string          `json:"speaker"`
+			Volume     string          `json:"volume"`
+			Book       string          `json:"book"`
+			Collection string          `json:"collection"`
+			FromYear   json.RawMessage `json:"from_year"`
+			ToYear     json.RawMessage `json:"to_year"`
 		}
-		_ = json.Unmarshal(args, &a)
+		if err := json.Unmarshal(args, &a); err != nil {
+			return "", fmt.Errorf("invalid gospel_search arguments: %w", err)
+		}
 		q := url.Values{}
 		q.Set("q", a.Query)
 		if a.Mode != "" {
@@ -197,11 +199,11 @@ func (c *client) dispatchTool(name string, args json.RawMessage) (string, error)
 		if strings.TrimSpace(a.Collection) != "" {
 			q.Set("collection", strings.TrimSpace(a.Collection))
 		}
-		if a.FromYear != 0 {
-			q.Set("from_year", fmt.Sprint(a.FromYear))
+		if s, ok := rawJSONScalar(a.FromYear); ok {
+			q.Set("from_year", s)
 		}
-		if a.ToYear != 0 {
-			q.Set("to_year", fmt.Sprint(a.ToYear))
+		if s, ok := rawJSONScalar(a.ToYear); ok {
+			q.Set("to_year", s)
 		}
 		return c.callJSON("GET", "/api/search?"+q.Encode(), nil)
 
@@ -346,6 +348,25 @@ func (c *client) callJSON(method, path string, body any) (string, error) {
 
 func send(enc *json.Encoder, resp rpcResp) {
 	_ = enc.Encode(resp)
+}
+
+// rawJSONScalar converts a JSON scalar (string or number) to text so /api/search
+// can validate it (e.g. "1990" works; "1990s", 1990.5, and 0 are rejected with
+// a 400 naming the field instead of being silently dropped).
+func rawJSONScalar(raw json.RawMessage) (string, bool) {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return "", false
+		}
+		return s, true
+	}
+	return string(b), true
 }
 
 func envOr(key, def string) string {

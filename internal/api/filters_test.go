@@ -186,9 +186,12 @@ func TestSearchFiltersHTTPAndCatalog(t *testing.T) {
 	}{
 		{"/api/search?q=light&volume=Nope", "Old Testament (ot)"},
 		{"/api/search?q=light&book=Nope", "Alma"},
+		{"/api/search?q=light&book=Official+Declaration", "not in this library"},
 		{"/api/search?q=light&collection=Nope", "general-handbook"},
 		{"/api/search?q=light&from_year=abc", "invalid from_year"},
+		{"/api/search?q=light&from_year=99999999999", "invalid from_year"},
 		{"/api/search?q=light&from_year=2025&to_year=2020", "less than or equal"},
+		{"/api/search?q=light&sources=study-aids", "valid sources"},
 	} {
 		rec := doReq(tc.target)
 		if rec.Code != http.StatusBadRequest {
@@ -231,5 +234,64 @@ func TestSearchFiltersHTTPAndCatalog(t *testing.T) {
 	rec = doReq("/api/list?type=scriptures&volume=Nope")
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Old Testament (ot)") {
 		t.Errorf("/api/list unknown volume: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestSearchBackCompatSpeakerAndMixedSources pins two existing behaviors from
+// main so callers never break: (1) speaker alone overrides sources even when
+// sources lacks talks; (2) a mix of known and unknown source words searches
+// the known ones instead of returning 400. Green on both main and this branch.
+func TestSearchBackCompatSpeakerAndMixedSources(t *testing.T) {
+	dsn := testdb.URL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	d, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = d.Pool.Exec(context.Background(), `TRUNCATE scriptures, talks, manuals, books, study_aids, embeddings RESTART IDENTITY`)
+		d.Close()
+	}()
+	if _, err := d.Pool.Exec(ctx, `TRUNCATE scriptures, talks, manuals, books, study_aids, embeddings RESTART IDENTITY`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Pool.Exec(ctx, `INSERT INTO talks (year, month, speaker, title, content, file_path) VALUES
+		(2021, '10', 'Elder David A. Bednar', 'Covenants', 'Honoring covenants with faith.', 'a')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Pool.Exec(ctx, `INSERT INTO scriptures (volume, book, chapter, verse, reference, text, file_path) VALUES
+		('bofm','moro',7,39,'Moroni 7:39','ye have faith in Christ','c')`); err != nil {
+		t.Fatal(err)
+	}
+	router := (&Server{Cfg: &config.Config{}, DB: d, Searcher: &search.Searcher{DB: d}}).Router()
+	get := func(target string) []search.Result {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req = req.WithContext(auth.WithInternalTrusted(req.Context()))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status %d: %s", target, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Results []search.Result `json:"results"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Results
+	}
+
+	// 1. speaker with sources=scriptures still answers 200 with talks.
+	got := get("/api/search?q=faith&mode=keyword&speaker=Bednar&sources=scriptures")
+	if len(got) != 1 || got[0].SourceType != "talks" || got[0].Speaker != "Elder David A. Bednar" {
+		t.Errorf("speaker=Bednar&sources=scriptures: %+v, want Bednar talk", got)
+	}
+
+	// 2. sources=talks,study-aids ignores the unknown word and searches talks.
+	got = get("/api/search?q=faith&mode=keyword&sources=talks,study-aids")
+	if len(got) != 1 || got[0].SourceType != "talks" {
+		t.Errorf("sources=talks,study-aids: %+v, want 1 talk", got)
 	}
 }

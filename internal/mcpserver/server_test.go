@@ -129,3 +129,73 @@ func TestSearchAndListForwardFilters(t *testing.T) {
 		t.Errorf("gospel_list forwarded path=%q query=%v", lastPath, lastQuery)
 	}
 }
+
+func TestSearchYearParsingNotDroppedSilently(t *testing.T) {
+	stub := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fy := r.URL.Query().Get("from_year")
+		ty := r.URL.Query().Get("to_year")
+		if fy != "" && fy != "1990" {
+			http.Error(w, "invalid from_year "+fy, http.StatusBadRequest)
+			return
+		}
+		if ty != "" && ty != "2020" {
+			http.Error(w, "invalid to_year "+ty, http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	s := New(stub, "test")
+	tool := s.mcp.ListTools()["gospel_search"]
+
+	// String "1990" works.
+	res, err := tool.Handler(context.Background(), mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name:      "gospel_search",
+			Arguments: map[string]any{"query": "faith", "from_year": "1990", "to_year": float64(2020)},
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("quoted 1990 failed: err=%v res=%+v", err, res)
+	}
+
+	// "1990s", 1990.5, 0 must NOT be dropped silently; they must reach /api/search and error naming the field.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"string 1990s", map[string]any{"query": "faith", "from_year": "1990s"}, "from_year"},
+		{"float 1990.5", map[string]any{"query": "faith", "from_year": 1990.5}, "from_year"},
+		{"zero from_year", map[string]any{"query": "faith", "from_year": float64(0)}, "from_year"},
+		{"string to_year", map[string]any{"query": "faith", "to_year": "2020s"}, "to_year"},
+	} {
+		res, err := tool.Handler(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Name: "gospel_search", Arguments: tc.args},
+		})
+		if err != nil {
+			t.Fatalf("%s: unexpected transport error: %v", tc.name, err)
+		}
+		if !res.IsError {
+			t.Errorf("%s: expected tool error, got success: %+v", tc.name, res)
+			continue
+		}
+		if len(res.Content) == 0 {
+			t.Errorf("%s: empty error content", tc.name)
+			continue
+		}
+		tcText, _ := res.Content[0].(mcp.TextContent)
+		if tcText.Text == "" || !containsStr(tcText.Text, tc.want) {
+			t.Errorf("%s: error text %q does not name %q", tc.name, tcText.Text, tc.want)
+		}
+	}
+}
+
+func containsStr(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}
