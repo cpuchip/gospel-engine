@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -60,6 +61,12 @@ type Config struct {
 	GoogleClientSecret string
 	GoogleRedirectURL  string
 	CookieSecure       bool
+	// MCP OAuth 2.1 for /mcp (internal/mcpoauth): gated off by default until
+	// MCP_OAUTH=true. PublicBaseURL defaults to the scheme+host of
+	// GOOGLE_REDIRECT_URL when PUBLIC_BASE_URL is unset.
+	MCPOAuth               bool
+	PublicBaseURL          string
+	MCPOAuthExtraRedirects []string
 	// EmbedTaskPrefixes names the query/document prefix preset sent to the
 	// embedding model (embed.SetTaskPrefixes): "" or "none" = text as-is (the
 	// engine before v3), "nomic-v1.5" = nomic's card prefixes. It must match how
@@ -87,17 +94,32 @@ func Load() (*Config, error) {
 		EmbedRequestTimeo:  time.Duration(envInt("EMBED_TIMEOUT_SECONDS", 60)) * time.Second,
 		EmbedReprobe:       time.Duration(envInt("EMBED_REPROBE_SECONDS", 60)) * time.Second,
 		CitationContact:    env("CITATION_CONTACT", "stuffleberryco+privacy@gmail.com"),
-		GoogleClientID:     os.Getenv("GOOGLE_CLIENT_ID"),
-		GoogleClientSecret: os.Getenv("GOOGLE_CLIENT_SECRET"),
-		GoogleRedirectURL:  os.Getenv("GOOGLE_REDIRECT_URL"),
-		CookieSecure:       envBool("COOKIE_SECURE", true),
-		EmbedTaskPrefixes:  env("EMBED_TASK_PREFIXES", ""),
-		DevMode:            envBool("DEV_MODE", false),
+		GoogleClientID:         os.Getenv("GOOGLE_CLIENT_ID"),
+		GoogleClientSecret:     os.Getenv("GOOGLE_CLIENT_SECRET"),
+		GoogleRedirectURL:      os.Getenv("GOOGLE_REDIRECT_URL"),
+		CookieSecure:           envBool("COOKIE_SECURE", true),
+		MCPOAuth:               envBool("MCP_OAUTH", false),
+		PublicBaseURL:          strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/"),
+		MCPOAuthExtraRedirects: envList("MCP_OAUTH_EXTRA_REDIRECTS"),
+		EmbedTaskPrefixes:      env("EMBED_TASK_PREFIXES", ""),
+		DevMode:                envBool("DEV_MODE", false),
+	}
+	if c.PublicBaseURL == "" {
+		c.PublicBaseURL = originFromURL(c.GoogleRedirectURL)
 	}
 	if c.DatabaseURL == "" {
 		return nil, fmt.Errorf("GOSPEL_DB is required")
 	}
 	return c, nil
+}
+
+// originFromURL returns scheme://host from a full http/https URL, or "".
+func originFromURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 func env(key, def string) string {

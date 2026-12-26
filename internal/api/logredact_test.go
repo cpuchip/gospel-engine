@@ -14,11 +14,14 @@ import (
 
 func TestRedactURI(t *testing.T) {
 	for in, want := range map[string]string{
-		"/api/search?q=faith":                          "/api/search?q=faith",
-		"/auth/google/callback?state=abc&code=4/0Axyz": "/auth/google/callback?[redacted]",
-		"/api/search?q=faith&key=stdy_secret":          "/api/search?key=REDACTED&q=faith",
-		"/api/get?reference=Ether+12:27":               "/api/get?reference=Ether+12:27",
-		"/keys":                                        "/keys",
+		"/api/search?q=faith":                                        "/api/search?q=faith",
+		"/auth/google/callback?state=abc&code=4/0Axyz":               "/auth/google/callback?[redacted]",
+		"/oauth/authorize?client_id=c1&code_challenge=xyz&state=s1":  "/oauth/authorize?[redacted]",
+		"/oauth/token?code=secret&code_verifier=v1&refresh_token=rt": "/oauth/token?[redacted]",
+		"/api/search?q=faith&key=stdy_secret":                        "/api/search?key=REDACTED&q=faith",
+		"/api/search?code_challenge=cc&code_verifier=cv&refresh_token=rt": "/api/search?code_challenge=REDACTED&code_verifier=REDACTED&refresh_token=REDACTED",
+		"/api/get?reference=Ether+12:27":                             "/api/get?reference=Ether+12:27",
+		"/keys":                                                      "/keys",
 	} {
 		u, _ := url.ParseRequestURI(in)
 		if got := redactURI(u); got != want {

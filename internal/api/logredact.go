@@ -10,18 +10,29 @@ import (
 )
 
 // redactedParams are query parameters whose values never reach the request
-// log: credentials a client might put in a URL, and OAuth's one-time code.
-var redactedParams = map[string]bool{"key": true, "token": true, "access_token": true, "code": true, "state": true}
+// log: credentials a client might put in a URL, and OAuth's one-time code,
+// PKCE parameters, and refresh tokens.
+var redactedParams = map[string]bool{
+	"key":            true,
+	"token":          true,
+	"access_token":   true,
+	"refresh_token":  true,
+	"code":           true,
+	"state":          true,
+	"code_challenge": true,
+	"code_verifier":  true,
+}
 
-// redactURI is the request line the log may show: under /auth/ the query is
-// dropped whole (the OAuth callback carries code and state); elsewhere the
-// values of redactedParams are replaced.
+// redactURI is the request line the log may show: under /auth/ and /oauth/ the
+// query is dropped whole (OAuth callbacks and authorization requests carry
+// codes, state, and PKCE parameters); elsewhere the values of redactedParams
+// are replaced.
 func redactURI(u *url.URL) string {
 	p := u.EscapedPath()
 	if u.RawQuery == "" {
 		return p
 	}
-	if strings.HasPrefix(u.Path, "/auth/") {
+	if strings.HasPrefix(u.Path, "/auth/") || strings.HasPrefix(u.Path, "/oauth/") {
 		return p + "?[redacted]"
 	}
 	q := u.Query()

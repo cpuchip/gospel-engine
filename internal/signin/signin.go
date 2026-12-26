@@ -69,10 +69,27 @@ type Config struct {
 	Contact      string // the privacy contact address
 }
 
+// OAuthGrantRow is one row in the "Signed-in apps" table on /keys.
+type OAuthGrantRow struct {
+	ID       int64
+	Name     string
+	Target   string
+	Created  string
+	LastUsed string
+	Expires  string
+	Status   string
+	Live     bool
+}
+
 // Handler serves the sign-in, key and privacy pages.
 type Handler struct {
 	DB  *db.DB
 	Cfg Config
+
+	// Optional hooks wired when MCP OAuth is enabled. When nil, sign-in
+	// always redirects to /keys and /keys renders API keys only.
+	PostLoginTarget func(*http.Request) string
+	ListOAuthGrants func(ctx context.Context, userID int64) ([]OAuthGrantRow, error)
 
 	// Google's endpoints; tests point them at a fake.
 	AuthURL     string
@@ -98,6 +115,7 @@ func New(database *db.DB, cfg Config) *Handler {
 // SessionUser is the signed-in user resolved from the session cookie.
 type SessionUser struct {
 	UserID int64
+	Sub    string
 	Email  string
 	CSRF   string
 }
@@ -108,7 +126,7 @@ func (h *Handler) CurrentUser(ctx context.Context, r *http.Request) *SessionUser
 	if s == nil {
 		return nil
 	}
-	return &SessionUser{UserID: s.userID, Email: s.email, CSRF: s.csrf}
+	return &SessionUser{UserID: s.userID, Sub: s.sub, Email: s.email, CSRF: s.csrf}
 }
 
 // RateLimit returns the per-person requests-per-minute limit (same as a key).
@@ -191,6 +209,17 @@ func (h *Handler) cookie(name string) string {
 		return "__Host-" + name
 	}
 	return name
+}
+
+// CookieName returns the "__Host-"-prefixed cookie name over HTTPS, or the
+// bare name for local http development.
+func (h *Handler) CookieName(name string) string {
+	return h.cookie(name)
+}
+
+// SetCookie sets an HttpOnly, SameSite=Lax cookie using the handler's secure policy.
+func (h *Handler) SetCookie(w http.ResponseWriter, name, value string, maxAge int) {
+	h.setCookie(w, name, value, maxAge)
 }
 
 func (h *Handler) setCookie(w http.ResponseWriter, name, value string, maxAge int) {
@@ -333,6 +362,23 @@ func (h *Handler) renderKeys(w http.ResponseWriter, r *http.Request, s *session,
 		rows = append(rows, rw)
 	}
 	data := map[string]any{"Email": s.email, "CSRF": s.csrf, "Keys": rows, "Live": live, "Max": maxLiveKeys, "RateLimit": keyRateLimit}
+	if h.ListOAuthGrants != nil {
+		data["OAuthEnabled"] = true
+		grants, gerr := h.ListOAuthGrants(r.Context(), s.userID)
+		if gerr != nil {
+			log.Printf("signin: list oauth grants: %v", gerr)
+			data["OAuthError"] = "Your signed-in apps could not be read just now; try again."
+		} else {
+			liveGrants := 0
+			for _, g := range grants {
+				if g.Live {
+					liveGrants++
+				}
+			}
+			data["OAuthGrants"] = grants
+			data["OAuthLive"] = liveGrants
+		}
+	}
 	for k, v := range extra {
 		data[k] = v
 	}
@@ -519,6 +565,11 @@ func (h *Handler) callback(w http.ResponseWriter, r *http.Request) {
 		h.setCookie(w, "engine_next", "", -1)
 		if next := h.checkNext(nc.Value); next != "" {
 			dest = next
+		}
+	}
+	if h.PostLoginTarget != nil {
+		if t := h.PostLoginTarget(r); t == "/oauth/authorize" {
+			dest = t
 		}
 	}
 	http.Redirect(w, r, dest, http.StatusFound)

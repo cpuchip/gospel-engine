@@ -355,4 +355,80 @@ func TestSafeNextPathAndCookie(t *testing.T) {
 	}
 }
 
+// TestCallbackRedirectPrecedenceAgainstPostgres verifies that callback() routes
+// to /oauth/authorize when both engine_next and a pending OAuth request are
+// present (while still clearing engine_next), and routes to /search?... when
+// only engine_next is present.
+func TestCallbackRedirectPrecedenceAgainstPostgres(t *testing.T) {
+	dsn := testdb.URL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	d, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	g := fakeGoogle(t, "sub-redir", "redir@example.org", true)
+	h := New(d, Config{ClientID: "id", ClientSecret: "secret", CookieSecure: false, Contact: "c@example.org"})
+	h.TokenURL, h.UserInfoURL, h.AuthURL = g.URL+"/token", g.URL+"/userinfo", g.URL+"/auth"
+	r := chi.NewRouter()
+	h.Mount(r)
+	site := httptest.NewServer(r)
+	defer site.Close()
+	h.Cfg.RedirectURL = site.URL + "/auth/google/callback"
+
+	runCallback := func(withOAuth bool, nextPath string) (loc string, clearedNext bool) {
+		if withOAuth {
+			h.PostLoginTarget = func(*http.Request) string { return "/oauth/authorize" }
+		} else {
+			h.PostLoginTarget = nil
+		}
+		noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		loginURL := site.URL + "/auth/google/login"
+		if nextPath != "" {
+			loginURL += "?next=" + url.QueryEscape(nextPath)
+		}
+		resp, err := noFollow.Get(loginURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gLoc, _ := url.Parse(resp.Header.Get("Location"))
+		cookies := resp.Cookies()
+		resp.Body.Close()
+
+		cbReq, _ := http.NewRequest(http.MethodGet, site.URL+"/auth/google/callback?"+url.Values{
+			"state": {gLoc.Query().Get("state")},
+			"code":  {"good-code"},
+		}.Encode(), nil)
+		for _, c := range cookies {
+			cbReq.AddCookie(c)
+		}
+		cbResp, err := noFollow.Do(cbReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cbResp.Body.Close()
+		for _, c := range cbResp.Cookies() {
+			if c.Name == "engine_next" && c.MaxAge < 0 {
+				clearedNext = true
+			}
+		}
+		return cbResp.Header.Get("Location"), clearedNext
+	}
+
+	// 1. Both cookies present: /oauth/authorize wins and engine_next is cleared.
+	if loc, cleared := runCallback(true, "/search?speaker=Russell+M.+Nelson"); loc != "/oauth/authorize" || !cleared {
+		t.Fatalf("both cookies: loc=%q clearedNext=%t, want /oauth/authorize and true", loc, cleared)
+	}
+	// 2. Only engine_next present: /search?speaker=Russell+M.+Nelson wins and engine_next is cleared.
+	if loc, cleared := runCallback(false, "/search?speaker=Russell+M.+Nelson"); loc != "/search?speaker=Russell+M.+Nelson" || !cleared {
+		t.Fatalf("search next only: loc=%q clearedNext=%t", loc, cleared)
+	}
+	// 3. Neither present: /keys.
+	if loc, _ := runCallback(false, ""); loc != "/keys" {
+		t.Fatalf("neither cookie: loc=%q, want /keys", loc)
+	}
+}
+
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }

@@ -51,6 +51,30 @@
   <p class="muted">No keys yet.</p>
   {{end}}
 
+  {{if .OAuthEnabled}}
+  <h2>Signed-in apps</h2>
+  <p class="muted">Apps signed in to the hosted MCP endpoint with your account. Each app has read-only access to the gospel library and its own 600 requests/minute limit.</p>
+  {{if .OAuthError}}
+  <div class="panel error">{{.OAuthError}}</div>
+  {{else if .OAuthGrants}}
+  <div class="scroll"><table>
+    <tr><th>App (self-reported)</th><th>Destination</th><th>Created</th><th>Last used</th><th>Expires</th><th>Status</th><th></th></tr>
+    {{range .OAuthGrants}}
+    <tr>
+      <td>{{.Name}}</td>
+      <td><code>{{.Target}}</code></td><td>{{.Created}}</td><td>{{.LastUsed}}</td><td>{{.Expires}}</td><td>{{.Status}}</td>
+      <td>{{if .Live}}<form class="inline" method="post" action="/oauth/grants/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="quiet" type="submit">Sign out</button></form>{{end}}</td>
+    </tr>
+    {{end}}
+  </table></div>
+  {{if gt .OAuthLive 0}}
+  <p><form class="inline" method="post" action="/oauth/grants/revoke-all"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet" type="submit">Sign out all apps</button></form></p>
+  {{end}}
+  {{else}}
+  <p class="muted">No signed-in apps yet.</p>
+  {{end}}
+  {{end}}
+
   <h2>Delete your account</h2>
   <form method="post" action="/account/delete" class="row">
     <input type="hidden" name="csrf" value="{{.CSRF}}">

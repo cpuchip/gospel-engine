@@ -26,6 +26,7 @@ import (
 	"github.com/cpuchip/gospel-engine/internal/db"
 	"github.com/cpuchip/gospel-engine/internal/embed"
 	"github.com/cpuchip/gospel-engine/internal/indexer"
+	"github.com/cpuchip/gospel-engine/internal/mcpoauth"
 	"github.com/cpuchip/gospel-engine/internal/ratelimit"
 	"github.com/cpuchip/gospel-engine/internal/search"
 	"github.com/cpuchip/gospel-engine/internal/signin"
@@ -46,6 +47,7 @@ type Server struct {
 	Limiter   *ratelimit.Limiter // per-key rate limits; nil disables them (main always sets one)
 	Citations *citations.Client  // BYU Scripture Citation Index lookups; nil answers 503
 	Signin    *signin.Handler    // Google sign-in, the key page and /privacy; nil serves none of them
+	MCPOAuth  *mcpoauth.Handler  // MCP OAuth 2.1 endpoints (/.well-known/*, /oauth/*); nil or disabled answers 404
 	Started   time.Time
 
 	binSumMu    sync.Mutex
@@ -63,7 +65,7 @@ func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
+	r.Use(xRealIPOnly)
 	r.Use(redactingLogger) // chi's logger, with credentials and OAuth codes removed from the logged URL
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(60 * time.Second))
@@ -80,6 +82,12 @@ func (s *Server) Router() http.Handler {
 		s.Signin.Mount(r)
 	}
 	s.mountSearchPage(r)
+
+	// MCP OAuth 2.1 discovery, registration, consent, token and revocation
+	// routes. When MCP_OAUTH is off every route answers 404.
+	if s.MCPOAuth != nil {
+		s.MCPOAuth.Mount(r)
+	}
 
 	// Authenticated API.
 	r.Group(func(g chi.Router) {
