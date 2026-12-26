@@ -162,10 +162,16 @@ func (c *client) dispatchTool(name string, args json.RawMessage) (string, error)
 	switch name {
 	case "gospel_search":
 		var a struct {
-			Query   string   `json:"query"`
-			Mode    string   `json:"mode"`
-			Sources []string `json:"sources"`
-			Limit   int      `json:"limit"`
+			Query      string   `json:"query"`
+			Mode       string   `json:"mode"`
+			Sources    []string `json:"sources"`
+			Limit      int      `json:"limit"`
+			Speaker    string   `json:"speaker"`
+			Volume     string   `json:"volume"`
+			Book       string   `json:"book"`
+			Collection string   `json:"collection"`
+			FromYear   int      `json:"from_year"`
+			ToYear     int      `json:"to_year"`
 		}
 		_ = json.Unmarshal(args, &a)
 		q := url.Values{}
@@ -178,6 +184,24 @@ func (c *client) dispatchTool(name string, args json.RawMessage) (string, error)
 		}
 		if len(a.Sources) > 0 {
 			q.Set("sources", strings.Join(a.Sources, ","))
+		}
+		if strings.TrimSpace(a.Speaker) != "" {
+			q.Set("speaker", strings.TrimSpace(a.Speaker))
+		}
+		if strings.TrimSpace(a.Volume) != "" {
+			q.Set("volume", strings.TrimSpace(a.Volume))
+		}
+		if strings.TrimSpace(a.Book) != "" {
+			q.Set("book", strings.TrimSpace(a.Book))
+		}
+		if strings.TrimSpace(a.Collection) != "" {
+			q.Set("collection", strings.TrimSpace(a.Collection))
+		}
+		if a.FromYear != 0 {
+			q.Set("from_year", fmt.Sprint(a.FromYear))
+		}
+		if a.ToYear != 0 {
+			q.Set("to_year", fmt.Sprint(a.ToYear))
 		}
 		return c.callJSON("GET", "/api/search?"+q.Encode(), nil)
 
@@ -268,12 +292,16 @@ func (c *client) dispatchTool(name string, args json.RawMessage) (string, error)
 
 	case "gospel_list":
 		var a struct {
-			Type string `json:"type"`
+			Type   string `json:"type"`
+			Volume string `json:"volume"`
 		}
 		_ = json.Unmarshal(args, &a)
 		q := url.Values{}
 		if a.Type != "" {
 			q.Set("type", a.Type)
+		}
+		if strings.TrimSpace(a.Volume) != "" {
+			q.Set("volume", strings.TrimSpace(a.Volume))
 		}
 		return c.callJSON("GET", "/api/list?"+q.Encode(), nil)
 
@@ -336,10 +364,16 @@ var tools = []map[string]any{
 		"inputSchema": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"query":   map[string]any{"type": "string", "description": "Natural-language search query"},
-				"mode":    map[string]any{"type": "string", "enum": []string{"keyword", "semantic", "hybrid"}, "description": "Search mode (default: hybrid)"},
-				"sources": map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"scriptures", "talks", "manuals", "books", "study_aids"}}, "description": "Subset of: scriptures, talks, manuals, books, study_aids"},
-				"limit":   map[string]any{"type": "integer", "description": "Max results (default 20, cap 100)"},
+				"query":      map[string]any{"type": "string", "description": "Natural-language search query"},
+				"mode":       map[string]any{"type": "string", "enum": []string{"keyword", "semantic", "hybrid"}, "description": "Search mode (default: hybrid)"},
+				"sources":    map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"scriptures", "talks", "manuals", "books", "study_aids"}}, "description": "Subset of: scriptures, talks, manuals, books, study_aids"},
+				"limit":      map[string]any{"type": "integer", "description": "Max results (default 20, cap 100)"},
+				"speaker":    map[string]any{"type": "string", "description": "Only talks by this speaker (case-insensitive substring); implies sources = talks"},
+				"volume":     map[string]any{"type": "string", "description": "Narrow scriptures to one standard work (e.g. Old Testament, ot, Book of Mormon, bofm)"},
+				"book":       map[string]any{"type": "string", "description": "Narrow scriptures to one book (e.g. Alma, 1 Nephi, Enos, D&C)"},
+				"collection": map[string]any{"type": "string", "description": "Narrow manuals, books, or study_aids to one collection (e.g. general-handbook, lecture-on-faith, tg)"},
+				"from_year":  map[string]any{"type": "integer", "description": "Only talks from this conference year onward (inclusive)"},
+				"to_year":    map[string]any{"type": "integer", "description": "Only talks up to this conference year (inclusive)"},
 			},
 			"required": []string{"query"},
 		},
@@ -428,11 +462,12 @@ var tools = []map[string]any{
 	},
 	{
 		"name":        "gospel_list",
-		"description": "List available content. type=scriptures returns volume summaries; type=talks lists conference sessions; type=manuals lists collections; type=books lists collections; type=study_aids returns per-aid-type counts (tg/bd/gs/jst); omit type for overall stats.",
+		"description": "List available content and filter values. type=scriptures returns volume summaries (pass volume for books); type=talks lists conference sessions; type=manuals lists collections; type=books lists collections; type=study_aids returns per-aid-type counts (tg/bd/gs/jst); type=filters returns the full search filter catalog; omit type for overall stats.",
 		"inputSchema": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"type": map[string]any{"type": "string", "enum": []string{"scriptures", "talks", "manuals", "books", "study_aids"}},
+				"type":   map[string]any{"type": "string", "enum": []string{"scriptures", "talks", "manuals", "books", "study_aids", "filters"}},
+				"volume": map[string]any{"type": "string", "description": "With type=scriptures, list books in this volume"},
 			},
 		},
 	},

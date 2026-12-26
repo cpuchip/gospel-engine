@@ -69,6 +69,7 @@ func (s *Server) Router() http.Handler {
 	r.Group(func(g chi.Router) {
 		g.Use(auth.Middleware(s.DB, s.Cfg.DevMode, s.Limiter))
 		g.Get("/api/search", s.handleSearch)
+		g.Get("/api/filters", s.handleFilters)
 		g.Get("/api/get", s.handleGet)
 		g.Get("/api/list", s.handleList)
 		g.Get("/api/related", s.handleRelated)
@@ -174,21 +175,52 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(limitStr)
 
 	var sources []search.Source
-	for _, s := range strings.Split(r.URL.Query().Get("sources"), ",") {
-		s = strings.TrimSpace(s)
-		if s != "" {
-			sources = append(sources, search.Source(s))
+	for _, src := range strings.Split(r.URL.Query().Get("sources"), ",") {
+		src = strings.TrimSpace(src)
+		if src != "" {
+			sources = append(sources, search.Source(src))
 		}
+	}
+
+	var fromYear, toYear int
+	if raw := strings.TrimSpace(r.URL.Query().Get("from_year")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			http.Error(w, fmt.Sprintf("invalid from_year %q: must be a positive year", raw), http.StatusBadRequest)
+			return
+		}
+		fromYear = v
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("to_year")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			http.Error(w, fmt.Sprintf("invalid to_year %q: must be a positive year", raw), http.StatusBadRequest)
+			return
+		}
+		toYear = v
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
 	results, err := s.Searcher.Search(ctx, search.Options{
-		Query: q, Mode: mode, Sources: sources, Limit: limit,
-		Speaker: r.URL.Query().Get("speaker"),
+		Query:      q,
+		Mode:       mode,
+		Sources:    sources,
+		Limit:      limit,
+		Speaker:    r.URL.Query().Get("speaker"),
+		Volume:     r.URL.Query().Get("volume"),
+		Book:       r.URL.Query().Get("book"),
+		Collection: r.URL.Query().Get("collection"),
+		FromYear:   fromYear,
+		ToYear:     toYear,
 	})
 	if err != nil {
+		var filterErr *search.InvalidFilterError
+		if errors.As(err, &filterErr) {
+			http.Error(w, filterErr.Error(), http.StatusBadRequest)
+			return
+		}
 		http.Error(w, fmt.Sprintf("search failed: %v", err), http.StatusInternalServerError)
 		return
 	}
@@ -197,6 +229,19 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		"mode":    string(mode),
 		"results": results,
 	})
+}
+
+// ============================================================================
+// /api/filters — available filter values (volumes/books, talk years, collections)
+// ============================================================================
+
+func (s *Server) handleFilters(w http.ResponseWriter, r *http.Request) {
+	cat, err := s.Searcher.Filters(r.Context())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("filters failed: %v", err), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, cat)
 }
 
 // ============================================================================
@@ -485,6 +530,35 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	typ := r.URL.Query().Get("type")
 	switch typ {
 	case "scriptures":
+		if rawVol := strings.TrimSpace(r.URL.Query().Get("volume")); rawVol != "" {
+			volSlug, ok := search.NormalizeVolume(rawVol)
+			if !ok {
+				http.Error(w, fmt.Sprintf("unknown volume %q; valid volumes: %s", rawVol, search.ValidVolumesText()), http.StatusBadRequest)
+				return
+			}
+			cat, err := s.Searcher.Filters(r.Context())
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			var books []search.BookInfo
+			for _, v := range cat.Scriptures.Volumes {
+				if v.Slug == volSlug {
+					books = v.Books
+					break
+				}
+			}
+			if books == nil {
+				books = []search.BookInfo{}
+			}
+			writeJSON(w, 200, map[string]any{
+				"type":   "scriptures",
+				"volume": volSlug,
+				"name":   search.VolumeDisplayName(volSlug),
+				"items":  books,
+			})
+			return
+		}
 		// volumes summary
 		rows, err := s.DB.Pool.Query(r.Context(), `
 			SELECT volume, COUNT(DISTINCT book) AS books, COUNT(*) AS verses
@@ -504,6 +578,8 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 			items = append(items, map[string]any{"volume": v, "books": b, "verses": vs})
 		}
 		writeJSON(w, 200, map[string]any{"type": "scriptures", "items": items})
+	case "filters":
+		s.handleFilters(w, r)
 	case "talks":
 		rows, err := s.DB.Pool.Query(r.Context(), `
 			SELECT year, month, COUNT(*) AS talks

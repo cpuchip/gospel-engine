@@ -97,6 +97,11 @@ func (s *Server) register() {
 				mcp.Items(map[string]any{"type": "string", "enum": []string{"scriptures", "talks", "manuals", "books", "study_aids"}})),
 			mcp.WithNumber("limit", mcp.Description("Max results (default 20, cap 100)")),
 			mcp.WithString("speaker", mcp.Description("Only talks by this speaker, matched inside the name as the corpus has it (\"Bednar\", \"Russell M. Nelson\"); implies sources = talks. Use it for a known talk instead of putting the name in the query, where it pulls in talks that merely quote the speaker.")),
+			mcp.WithString("volume", mcp.Description("Narrow scriptures to one standard work: \"Old Testament\" (ot), \"New Testament\" (nt), \"Book of Mormon\" (bofm), \"Doctrine and Covenants\" (dc-testament), or \"Pearl of Great Price\" (pgp). Implies sources = scriptures.")),
+			mcp.WithString("book", mcp.Description("Narrow scriptures to one book (\"Alma\", \"1 Nephi\", \"Enos\", \"Matt\", \"D&C\"). Implies sources = scriptures.")),
+			mcp.WithString("collection", mcp.Description("Narrow manuals, books, or study_aids to one collection (e.g. \"general-handbook\", \"lecture-on-faith\", \"tg\" or \"Topical Guide\"). Use gospel_list(type=\"filters\") for valid names.")),
+			mcp.WithNumber("from_year", mcp.Description("Only talks from this conference year onward (inclusive). Implies sources = talks.")),
+			mcp.WithNumber("to_year", mcp.Description("Only talks up to this conference year (inclusive). Implies sources = talks.")),
 		),
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			query := strings.TrimSpace(req.GetString("query", ""))
@@ -116,6 +121,21 @@ func (s *Server) register() {
 			}
 			if speaker := strings.TrimSpace(req.GetString("speaker", "")); speaker != "" {
 				q.Set("speaker", speaker)
+			}
+			if volume := strings.TrimSpace(req.GetString("volume", "")); volume != "" {
+				q.Set("volume", volume)
+			}
+			if book := strings.TrimSpace(req.GetString("book", "")); book != "" {
+				q.Set("book", book)
+			}
+			if collection := strings.TrimSpace(req.GetString("collection", "")); collection != "" {
+				q.Set("collection", collection)
+			}
+			if fromYear := req.GetInt("from_year", 0); fromYear != 0 {
+				q.Set("from_year", fmt.Sprint(fromYear))
+			}
+			if toYear := req.GetInt("to_year", 0); toYear != 0 {
+				q.Set("to_year", fmt.Sprint(toYear))
 			}
 			body, err := s.callAPI(ctx, "/api/search?"+q.Encode())
 			if err != nil {
@@ -314,15 +334,19 @@ func (s *Server) register() {
 	// --- gospel_list ---------------------------------------------------
 	s.mcp.AddTool(
 		mcp.NewTool("gospel_list",
-			mcp.WithDescription("List available content. type=scriptures returns volume summaries; type=talks lists every conference session with its talk count, newest first; type=manuals lists collections; type=books lists collections; type=study_aids returns per-aid-type counts (tg/bd/gs/jst); omit type for overall stats."),
+			mcp.WithDescription("List available content and filter values. type=scriptures returns volume summaries (pass volume to list books in that volume); type=talks lists every conference session with its talk count, newest first; type=manuals lists collections; type=books lists collections; type=study_aids returns per-aid-type counts (tg/bd/gs/jst); type=filters returns the full search filter catalog (volumes/books, talk year bounds, and all collections); omit type for overall stats."),
 			readOnlyAnnotations(),
 			mcp.WithString("type", mcp.Description("Content type to list (omit for overall stats)"),
-				mcp.Enum("scriptures", "talks", "manuals", "books", "study_aids")),
+				mcp.Enum("scriptures", "talks", "manuals", "books", "study_aids", "filters")),
+			mcp.WithString("volume", mcp.Description("With type=scriptures, list books inside this volume (e.g. \"Book of Mormon\" or \"bofm\").")),
 		),
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			q := url.Values{}
 			if typ := strings.TrimSpace(req.GetString("type", "")); typ != "" {
 				q.Set("type", typ)
+			}
+			if vol := strings.TrimSpace(req.GetString("volume", "")); vol != "" {
+				q.Set("volume", vol)
 			}
 			body, err := s.callAPI(ctx, "/api/list?"+q.Encode())
 			if err != nil {

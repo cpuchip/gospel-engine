@@ -161,6 +161,19 @@ type Options struct {
 	// (case-insensitive; "Bednar" matches "Elder David A. Bednar"). Only talks
 	// have a speaker, so a speaker implies Sources = talks.
 	Speaker string
+	// Volume narrows scriptures to one standard work ("Old Testament", "ot",
+	// "Book of Mormon", "bofm", etc.). Implies Sources = scriptures.
+	Volume string
+	// Book narrows scriptures to one book ("Alma", "1 Nephi", "Enos", "dc").
+	// Implies Sources = scriptures.
+	Book string
+	// Collection narrows manuals (collection_id), books (collection), or
+	// study_aids (aid_type or display name, e.g. "tg" / "Topical Guide").
+	Collection string
+	// FromYear and ToYear bound talks by conference year (inclusive, 0 = unset).
+	// Implies Sources = talks.
+	FromYear int
+	ToYear   int
 }
 
 // Search runs the requested search, then decorates each result's source links
@@ -218,31 +231,22 @@ func webURLFromFilePath(fp string) string {
 
 // searchRaw runs the requested search and returns merged, sorted results.
 func (s *Searcher) searchRaw(ctx context.Context, opt Options) ([]Result, error) {
-	if opt.Limit <= 0 || opt.Limit > 100 {
-		opt.Limit = 20
-	}
-	if opt.Mode == "" {
-		opt.Mode = ModeHybrid
-	}
-	opt.Speaker = strings.TrimSpace(opt.Speaker)
-	if opt.Speaker != "" {
-		opt.Sources = []Source{SourceTalks}
-	}
-	if len(opt.Sources) == 0 {
-		opt.Sources = allSources
+	rOpt, err := s.resolveOptions(ctx, opt)
+	if err != nil {
+		return nil, err
 	}
 
-	switch opt.Mode {
+	switch rOpt.Mode {
 	case ModeKeyword:
-		return s.keyword(ctx, opt)
+		return s.keyword(ctx, rOpt)
 	case ModeSemantic:
 		client := s.semanticClient(ctx)
 		if client == nil {
 			return nil, fmt.Errorf("semantic search disabled (embedding backend unavailable)")
 		}
-		return s.semantic(ctx, client, opt)
+		return s.semantic(ctx, client, rOpt)
 	case ModeHybrid:
-		kw, err := s.keyword(ctx, opt)
+		kw, err := s.keyword(ctx, rOpt)
 		if err != nil {
 			return nil, fmt.Errorf("keyword: %w", err)
 		}
@@ -250,19 +254,19 @@ func (s *Searcher) searchRaw(ctx context.Context, opt Options) ([]Result, error)
 		if client == nil {
 			return kw, nil
 		}
-		sem, err := s.semantic(ctx, client, opt)
+		sem, err := s.semantic(ctx, client, rOpt)
 		if err != nil {
 			// Fall back to keyword-only on semantic failure.
 			return kw, nil
 		}
-		return rrfMerge(kw, sem, opt.Limit), nil
+		return rrfMerge(kw, sem, rOpt.Limit), nil
 	default:
-		return nil, fmt.Errorf("unknown search mode: %s", opt.Mode)
+		return nil, fmt.Errorf("unknown search mode: %s", rOpt.Mode)
 	}
 }
 
 // keyword runs a parallel-style FTS query across the requested sources.
-func (s *Searcher) keyword(ctx context.Context, opt Options) ([]Result, error) {
+func (s *Searcher) keyword(ctx context.Context, opt resolvedOptions) ([]Result, error) {
 	wantSet := sourceSet(opt.Sources)
 	var all []Result
 
@@ -272,9 +276,11 @@ func (s *Searcher) keyword(ctx context.Context, opt Options) ([]Result, error) {
 			       ts_rank(tsv, plainto_tsquery('english', $1)) AS rank
 			FROM scriptures
 			WHERE tsv @@ plainto_tsquery('english', $1)
+			  AND ($3 = '' OR volume = $3)
+			  AND ($4 = '' OR book = $4)
 			ORDER BY rank DESC
 			LIMIT $2
-		`, opt.Query, opt.Limit)
+		`, opt.Query, opt.Limit, opt.Volume, opt.Book)
 		if err != nil {
 			return nil, fmt.Errorf("scriptures fts: %w", err)
 		}
@@ -297,9 +303,11 @@ func (s *Searcher) keyword(ctx context.Context, opt Options) ([]Result, error) {
 			FROM talks
 			WHERE tsv @@ plainto_tsquery('english', $1)
 			  AND ($3 = '' OR speaker ILIKE '%' || $3 || '%')
+			  AND ($4 = 0 OR year >= $4)
+			  AND ($5 = 0 OR year <= $5)
 			ORDER BY rank DESC
 			LIMIT $2
-		`, opt.Query, opt.Limit, opt.Speaker)
+		`, opt.Query, opt.Limit, opt.Speaker, opt.FromYear, opt.ToYear)
 		if err != nil {
 			return nil, fmt.Errorf("talks fts: %w", err)
 		}
@@ -325,9 +333,10 @@ func (s *Searcher) keyword(ctx context.Context, opt Options) ([]Result, error) {
 			       ts_rank(tsv, plainto_tsquery('english', $1)) AS rank
 			FROM manuals
 			WHERE tsv @@ plainto_tsquery('english', $1)
+			  AND ($3 = '' OR collection_id = $3)
 			ORDER BY rank DESC
 			LIMIT $2
-		`, opt.Query, opt.Limit)
+		`, opt.Query, opt.Limit, opt.ManualColl)
 		if err != nil {
 			return nil, fmt.Errorf("manuals fts: %w", err)
 		}
@@ -353,9 +362,10 @@ func (s *Searcher) keyword(ctx context.Context, opt Options) ([]Result, error) {
 			       ts_rank(tsv, plainto_tsquery('english', $1)) AS rank
 			FROM books
 			WHERE tsv @@ plainto_tsquery('english', $1)
+			  AND ($3 = '' OR collection = $3)
 			ORDER BY rank DESC
 			LIMIT $2
-		`, opt.Query, opt.Limit)
+		`, opt.Query, opt.Limit, opt.BookColl)
 		if err != nil {
 			return nil, fmt.Errorf("books fts: %w", err)
 		}
@@ -381,9 +391,10 @@ func (s *Searcher) keyword(ctx context.Context, opt Options) ([]Result, error) {
 			       ts_rank(tsv, plainto_tsquery('english', $1)) AS rank
 			FROM study_aids
 			WHERE tsv @@ plainto_tsquery('english', $1)
+			  AND ($3 = '' OR aid_type = $3)
 			ORDER BY rank DESC
 			LIMIT $2
-		`, opt.Query, opt.Limit)
+		`, opt.Query, opt.Limit, opt.AidType)
 		if err != nil {
 			return nil, fmt.Errorf("study_aids fts: %w", err)
 		}
@@ -414,12 +425,12 @@ func (s *Searcher) keyword(ctx context.Context, opt Options) ([]Result, error) {
 // semantic runs a nearest-neighbor query against the embeddings table, then
 // enriches each row with metadata from the appropriate source table. The
 // caller passes the embeddings client resolved by semanticClient (never nil).
-func (s *Searcher) semantic(ctx context.Context, client *embed.Client, opt Options) ([]Result, error) {
+func (s *Searcher) semantic(ctx context.Context, client *embed.Client, opt resolvedOptions) ([]Result, error) {
 	vec, err := client.EmbedQuery(ctx, opt.Query)
 	if err != nil {
 		return nil, fmt.Errorf("embedding query: %w", err)
 	}
-	hits, err := s.nearest(ctx, pgvector.NewVector(vec), opt)
+	hits, err := s.nearestResolved(ctx, pgvector.NewVector(vec), opt)
 	if err != nil {
 		return nil, err
 	}
@@ -445,24 +456,29 @@ type ann struct {
 	similarity float64
 }
 
-// nearest returns up to opt.Limit embeddings rows closest to vec, restricted to
-// opt.Sources.
-//
-// With every source requested, one ANN pass over the table is right. It is
-// overfetched and filtered in Go against any source_type the API does not
-// serve; nothing the current indexer writes needs that, and the path is kept as
-// it was.
-//
-// With a subset, the filter has to reach the index. The executor applies WHERE
-// to the rows the HNSW scan hands back (its candidate list, ef_search rows),
-// and the corpus is lopsided: a verse scores well below a talk or manual chunk
-// on the same query, so that list holds no verse at all and a plain filter
-// returns nothing (semantic search over scriptures gave 0 to 1 rows at any
-// limit). hnsw.iterative_scan makes the index keep scanning until the LIMIT is
-// met or hnsw.max_scan_tuples is reached; relaxed_order returned the same rows
-// as an exact scan on the live corpus. The setting is per transaction, hence
-// the read-only tx.
+// nearest resolves opt and delegates to nearestResolved (kept for package tests).
 func (s *Searcher) nearest(ctx context.Context, vec pgvector.Vector, opt Options) ([]ann, error) {
+	rOpt, err := s.resolveOptions(ctx, opt)
+	if err != nil {
+		return nil, err
+	}
+	return s.nearestResolved(ctx, vec, rOpt)
+}
+
+// nearestResolved returns up to opt.Limit embeddings rows closest to vec,
+// restricted inside SQL to opt.Sources and any active sub-source filter.
+//
+// With every source requested and no sub-source filter, one ANN pass over the
+// table is right. With a source subset only, hnsw.iterative_scan keeps scanning
+// until LIMIT is met.
+//
+// With a sub-source filter (volume, book, collection, speaker, or talk years),
+// the matching rows can be a tiny sliver of the 372k-row embeddings table (e.g.
+// Enos is 27 verses = 0.007%): an HNSW scan would exhaust hnsw.max_scan_tuples
+// before finding them. Turning off single-row index scans inside the read-only
+// tx makes Postgres resolve the filter first, pull only those rows through the
+// (source_type, source_id) bitmap index, and sort them by exact cosine distance.
+func (s *Searcher) nearestResolved(ctx context.Context, vec pgvector.Vector, opt resolvedOptions) ([]ann, error) {
 	wantSet := sourceSet(opt.Sources)
 
 	collect := func(rows pgx.Rows) ([]ann, error) {
@@ -485,23 +501,51 @@ func (s *Searcher) nearest(ctx context.Context, vec pgvector.Vector, opt Options
 		return hits, rows.Err()
 	}
 
-	all := true
-	for _, src := range allSources {
-		if !wantSet[src] {
-			all = false
-			break
+	if !opt.hasSubFilter {
+		all := true
+		for _, src := range allSources {
+			if !wantSet[src] {
+				all = false
+				break
+			}
 		}
-	}
-	if all {
-		rows, err := s.DB.Pool.Query(ctx, `
+		if all {
+			rows, err := s.DB.Pool.Query(ctx, `
+				SELECT source_type, source_id, content,
+				       1 - (embedding <=> $1) AS similarity
+				FROM embeddings
+				ORDER BY embedding <=> $1
+				LIMIT $2
+			`, vec, opt.Limit*4)
+			if err != nil {
+				return nil, fmt.Errorf("embedding ANN query: %w", err)
+			}
+			return collect(rows)
+		}
+
+		tx, err := s.DB.Pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		if err != nil {
+			return nil, fmt.Errorf("embedding ANN tx: %w", err)
+		}
+		defer tx.Rollback(ctx)
+
+		types := make([]string, 0, len(opt.Sources))
+		for _, src := range opt.Sources {
+			types = append(types, string(src))
+		}
+		if _, err := tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = relaxed_order`); err != nil {
+			return nil, fmt.Errorf("embedding ANN iterative scan: %w", err)
+		}
+		rows, err := tx.Query(ctx, `
 			SELECT source_type, source_id, content,
 			       1 - (embedding <=> $1) AS similarity
 			FROM embeddings
+			WHERE source_type = ANY($3)
 			ORDER BY embedding <=> $1
 			LIMIT $2
-		`, vec, opt.Limit*4)
+		`, vec, opt.Limit, types)
 		if err != nil {
-			return nil, fmt.Errorf("embedding ANN query: %w", err)
+			return nil, fmt.Errorf("embedding ANN query (filtered): %w", err)
 		}
 		return collect(rows)
 	}
@@ -512,49 +556,193 @@ func (s *Searcher) nearest(ctx context.Context, vec pgvector.Vector, opt Options
 	}
 	defer tx.Rollback(ctx)
 
-	if opt.Speaker != "" {
-		// One speaker's paragraphs are a sliver of the table (a few thousand
-		// of 384k), too selective for the iterative index scan to find within
-		// its tuple budget. The exact answer is cheap at that size: with index
-		// scans off the planner reads the speaker's rows through the
-		// (source_type, source_id) bitmap and sorts them by distance.
-		if _, err := tx.Exec(ctx, `SET LOCAL enable_indexscan = off`); err != nil {
-			return nil, fmt.Errorf("embedding speaker scan: %w", err)
+	if _, err := tx.Exec(ctx, `SET LOCAL enable_indexscan = off`); err != nil {
+		return nil, fmt.Errorf("embedding filtered scan: %w", err)
+	}
+
+	var combined []ann
+	appendRows := func(rows pgx.Rows) error {
+		hits, err := collect(rows)
+		if err != nil {
+			return err
 		}
+		combined = append(combined, hits...)
+		return nil
+	}
+
+	if wantSet[SourceScriptures] {
 		rows, err := tx.Query(ctx, `
 			SELECT e.source_type, e.source_id, e.content,
 			       1 - (e.embedding <=> $1) AS similarity
 			FROM embeddings e
-			JOIN talks t ON t.id = e.source_id
-			WHERE e.source_type = 'talks' AND t.speaker ILIKE '%' || $3 || '%'
+			JOIN scriptures s ON s.id = e.source_id
+			WHERE e.source_type = 'scriptures'
+			  AND ($3 = '' OR s.volume = $3)
+			  AND ($4 = '' OR s.book = $4)
 			ORDER BY e.embedding <=> $1
 			LIMIT $2
-		`, vec, opt.Limit, opt.Speaker)
+		`, vec, opt.Limit, opt.Volume, opt.Book)
 		if err != nil {
-			return nil, fmt.Errorf("embedding ANN query (speaker): %w", err)
+			return nil, fmt.Errorf("embedding ANN query (scriptures): %w", err)
 		}
-		return collect(rows)
+		if err := appendRows(rows); err != nil {
+			return nil, err
+		}
 	}
 
-	types := make([]string, 0, len(opt.Sources))
-	for _, src := range opt.Sources {
-		types = append(types, string(src))
+	if wantSet[SourceTalks] {
+		const talksQuery = `
+			SELECT e.source_type, e.source_id, e.content,
+			       1 - (e.embedding <=> $1) AS similarity
+			FROM embeddings e
+			JOIN talks t ON t.id = e.source_id
+			WHERE e.source_type = 'talks'
+			  AND ($3 = '' OR t.speaker ILIKE '%' || $3 || '%')
+			  AND ($4 = 0 OR t.year >= $4)
+			  AND ($5 = 0 OR t.year <= $5)
+			ORDER BY e.embedding <=> $1
+			LIMIT $2
+		`
+		// A wide year-only range (e.g. 1971..2026) can cover >100k talk
+		// paragraphs (>25% of embeddings), where exact scan takes >1s while
+		// HNSW iterative scan answers in tens of ms. Check the cheap indexed
+		// talk count first; if iterative scan ever falls short of Limit, fall
+		// back to the exact scan so recall never drops.
+		usedFast := false
+		if opt.Speaker == "" && (opt.FromYear > 0 || opt.ToYear > 0) {
+			var talkCount int
+			if err := tx.QueryRow(ctx, `
+				SELECT COUNT(*) FROM talks
+				WHERE ($1 = 0 OR year >= $1)
+				  AND ($2 = 0 OR year <= $2)
+			`, opt.FromYear, opt.ToYear).Scan(&talkCount); err == nil && talkCount > 800 {
+				if _, err := tx.Exec(ctx, `SET LOCAL enable_indexscan = on`); err != nil {
+					return nil, fmt.Errorf("embedding talks fast scan toggle: %w", err)
+				}
+				if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+					return nil, fmt.Errorf("embedding talks fast seqscan off: %w", err)
+				}
+				if _, err := tx.Exec(ctx, `SET LOCAL enable_bitmapscan = off`); err != nil {
+					return nil, fmt.Errorf("embedding talks fast bitmap off: %w", err)
+				}
+				if _, err := tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = relaxed_order`); err != nil {
+					return nil, fmt.Errorf("embedding talks iterative scan: %w", err)
+				}
+				rows, err := tx.Query(ctx, `
+					SELECT e.source_type, e.source_id, e.content,
+					       1 - (e.embedding <=> $1) AS similarity
+					FROM embeddings e
+					WHERE e.source_type = 'talks'
+					  AND EXISTS (
+					    SELECT 1 FROM talks t
+					    WHERE t.id = e.source_id
+					      AND ($3 = 0 OR t.year >= $3)
+					      AND ($4 = 0 OR t.year <= $4)
+					  )
+					ORDER BY e.embedding <=> $1
+					LIMIT $2
+				`, vec, opt.Limit, opt.FromYear, opt.ToYear)
+				if err != nil {
+					return nil, fmt.Errorf("embedding ANN query (talks wide): %w", err)
+				}
+				hits, err := collect(rows)
+				if err != nil {
+					return nil, err
+				}
+				for _, reset := range []string{
+					`SET LOCAL enable_seqscan = on`,
+					`SET LOCAL enable_bitmapscan = on`,
+					`SET LOCAL enable_indexscan = off`,
+				} {
+					if _, err := tx.Exec(ctx, reset); err != nil {
+						return nil, fmt.Errorf("embedding talks scan restore: %w", err)
+					}
+				}
+				if len(hits) >= opt.Limit {
+					combined = append(combined, hits...)
+					usedFast = true
+				}
+			}
+		}
+		if !usedFast {
+			rows, err := tx.Query(ctx, talksQuery, vec, opt.Limit, opt.Speaker, opt.FromYear, opt.ToYear)
+			if err != nil {
+				return nil, fmt.Errorf("embedding ANN query (talks): %w", err)
+			}
+			if err := appendRows(rows); err != nil {
+				return nil, err
+			}
+		}
 	}
-	if _, err := tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = relaxed_order`); err != nil {
-		return nil, fmt.Errorf("embedding ANN iterative scan: %w", err)
+
+	if wantSet[SourceManuals] {
+		rows, err := tx.Query(ctx, `
+			SELECT e.source_type, e.source_id, e.content,
+			       1 - (e.embedding <=> $1) AS similarity
+			FROM embeddings e
+			JOIN manuals m ON m.id = e.source_id
+			WHERE e.source_type = 'manuals'
+			  AND m.collection_id = $3
+			ORDER BY e.embedding <=> $1
+			LIMIT $2
+		`, vec, opt.Limit, opt.ManualColl)
+		if err != nil {
+			return nil, fmt.Errorf("embedding ANN query (manuals): %w", err)
+		}
+		if err := appendRows(rows); err != nil {
+			return nil, err
+		}
 	}
-	rows, err := tx.Query(ctx, `
-		SELECT source_type, source_id, content,
-		       1 - (embedding <=> $1) AS similarity
-		FROM embeddings
-		WHERE source_type = ANY($3)
-		ORDER BY embedding <=> $1
-		LIMIT $2
-	`, vec, opt.Limit, types)
-	if err != nil {
-		return nil, fmt.Errorf("embedding ANN query (filtered): %w", err)
+
+	if wantSet[SourceBooks] {
+		rows, err := tx.Query(ctx, `
+			SELECT e.source_type, e.source_id, e.content,
+			       1 - (e.embedding <=> $1) AS similarity
+			FROM embeddings e
+			JOIN books b ON b.id = e.source_id
+			WHERE e.source_type = 'books'
+			  AND b.collection = $3
+			ORDER BY e.embedding <=> $1
+			LIMIT $2
+		`, vec, opt.Limit, opt.BookColl)
+		if err != nil {
+			return nil, fmt.Errorf("embedding ANN query (books): %w", err)
+		}
+		if err := appendRows(rows); err != nil {
+			return nil, err
+		}
 	}
-	return collect(rows)
+
+	if wantSet[SourceStudyAids] {
+		rows, err := tx.Query(ctx, `
+			SELECT e.source_type, e.source_id, e.content,
+			       1 - (e.embedding <=> $1) AS similarity
+			FROM embeddings e
+			JOIN study_aids a ON a.id = e.source_id
+			WHERE e.source_type = 'study_aids'
+			  AND a.aid_type = $3
+			ORDER BY e.embedding <=> $1
+			LIMIT $2
+		`, vec, opt.Limit, opt.AidType)
+		if err != nil {
+			return nil, fmt.Errorf("embedding ANN query (study_aids): %w", err)
+		}
+		if err := appendRows(rows); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(opt.Sources) > 1 && len(combined) > 1 {
+		for i := 1; i < len(combined); i++ {
+			for j := i; j > 0 && combined[j].similarity > combined[j-1].similarity; j-- {
+				combined[j], combined[j-1] = combined[j-1], combined[j]
+			}
+		}
+		if len(combined) > opt.Limit {
+			combined = combined[:opt.Limit]
+		}
+	}
+	return combined, nil
 }
 
 // enrich fills in title/reference/file_path from the source table.

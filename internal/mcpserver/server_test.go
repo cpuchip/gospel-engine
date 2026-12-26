@@ -1,9 +1,13 @@
 package mcpserver
 
 import (
+	"context"
 	"net/http"
+	"net/url"
 	"sort"
 	"testing"
+
+	"github.com/mark3labs/mcp-go/mcp"
 )
 
 // Every tool here only reads the engine's own corpus. The MCP library's
@@ -55,5 +59,73 @@ func TestToolsAdvertiseReadOnly(t *testing.T) {
 		if a.OpenWorldHint != nil && *a.OpenWorldHint != wantOpen {
 			t.Errorf("%s: openWorldHint = %v, want %v", name, *a.OpenWorldHint, wantOpen)
 		}
+	}
+}
+
+func TestSearchAndListForwardFilters(t *testing.T) {
+	var lastPath string
+	var lastQuery url.Values
+	stub := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastPath = r.URL.Path
+		lastQuery = r.URL.Query()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	s := New(stub, "test")
+	tools := s.mcp.ListTools()
+
+	res, err := tools["gospel_search"].Handler(context.Background(), mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: "gospel_search",
+			Arguments: map[string]any{
+				"query":      "faith",
+				"mode":       "semantic",
+				"volume":     "Book of Mormon",
+				"book":       "Enos",
+				"collection": "general-handbook",
+				"from_year":  2020,
+				"to_year":    2025,
+				"speaker":    "Bednar",
+				"limit":      5,
+			},
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("gospel_search call failed: err=%v res=%+v", err, res)
+	}
+	if lastPath != "/api/search" {
+		t.Fatalf("path = %q, want /api/search", lastPath)
+	}
+	wantParams := map[string]string{
+		"q":          "faith",
+		"mode":       "semantic",
+		"volume":     "Book of Mormon",
+		"book":       "Enos",
+		"collection": "general-handbook",
+		"from_year":  "2020",
+		"to_year":    "2025",
+		"speaker":    "Bednar",
+		"limit":      "5",
+	}
+	for k, want := range wantParams {
+		if got := lastQuery.Get(k); got != want {
+			t.Errorf("query param %s = %q, want %q", k, got, want)
+		}
+	}
+
+	res, err = tools["gospel_list"].Handler(context.Background(), mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: "gospel_list",
+			Arguments: map[string]any{
+				"type":   "scriptures",
+				"volume": "Old Testament",
+			},
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("gospel_list call failed: err=%v res=%+v", err, res)
+	}
+	if lastPath != "/api/list" || lastQuery.Get("type") != "scriptures" || lastQuery.Get("volume") != "Old Testament" {
+		t.Errorf("gospel_list forwarded path=%q query=%v", lastPath, lastQuery)
 	}
 }
