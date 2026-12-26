@@ -116,3 +116,33 @@ func TestSwapAndReexecRollbackOnStartFailure(t *testing.T) {
 		t.Errorf("exe was not rolled back after failed start: got %q, want %q", got, orig)
 	}
 }
+
+func TestRecentlyTriedCooldown(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "gospel-mcp")
+	sumA := strings.Repeat("a", 64)
+	sumB := strings.Repeat("b", 64)
+
+	if recentlyTried(exe, sumA, triedCooldown) {
+		t.Fatalf("expected false when no .update-tried exists")
+	}
+
+	recordTried(exe, sumA)
+	if !recentlyTried(exe, sumA, triedCooldown) {
+		t.Errorf("expected true for freshly recorded sum")
+	}
+	if !recentlyTried(exe, strings.ToUpper(sumA), triedCooldown) {
+		t.Errorf("expected case-insensitive match for freshly recorded sum")
+	}
+	if recentlyTried(exe, sumB, triedCooldown) {
+		t.Errorf("expected false when server advertises a different sum")
+	}
+
+	past := time.Now().Add(-25 * time.Hour)
+	if err := os.Chtimes(triedFilePath(exe), past, past); err != nil {
+		t.Fatal(err)
+	}
+	if recentlyTried(exe, sumA, triedCooldown) {
+		t.Errorf("expected false when .update-tried is older than 24 hours")
+	}
+}

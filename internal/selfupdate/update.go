@@ -9,8 +9,12 @@
 // proxy HTML error page), not against someone who controls the server.
 //
 // Safeguards:
-//   - Bounded timeouts: 5s for /api/version, 25s overall cap for the entire
-//     update (with up to 15s inside that budget for the startup check)
+//   - Bounded timeouts: 4s for /api/version, 8s overall cap for the entire
+//     update (download + startup check) so callers with a 10s startup limit
+//     are not stalled on a slow line
+//   - Once-per-24-hour per-checksum cooldown (<self>.update-tried, written
+//     before downloading) so a slow line, killed download, or server mismatch
+//     is not retried on every start
 //   - Mandatory SHA-256 verification before swap (refuses updates when the
 //     server provides no checksum or the downloaded file does not match)
 //   - Disk checksum check before download and right before swap so identical
@@ -45,10 +49,10 @@ import (
 
 const (
 	updatedFromEnv      = "GOSPEL_UPDATED_FROM_VERSION"
-	overallTimeout      = 25 * time.Second
-	versionCheckTimeout = 5 * time.Second
-	startCheckTimeout   = 15 * time.Second
+	overallTimeout      = 8 * time.Second
+	versionCheckTimeout = 4 * time.Second
 	staleStageMaxAge    = time.Hour
+	triedCooldown       = 24 * time.Hour
 )
 
 type versionResp struct {
@@ -143,7 +147,17 @@ func Check(serverURL, currentVersion string) error {
 		return nil
 	}
 
+	// Try each advertised checksum at most once per 24 hours so a slow line or
+	// server/binary mismatch does not stall every subsequent start.
+	if recentlyTried(exe, want, triedCooldown) {
+		return nil
+	}
+
 	dlURL := strings.TrimRight(serverURL, "/") + "/download/" + binName
+
+	// Record the attempt BEFORE downloading so even if the caller kills this
+	// process mid-download, the next start skips immediately.
+	recordTried(exe, want)
 
 	// Stage download next to the running binary, preserving .exe on Windows so
 	// the pre-swap execution check can run it directly.
@@ -159,7 +173,7 @@ func Check(serverURL, currentVersion string) error {
 	}()
 
 	if err := download(overallCtx, cli, dlURL, stage); err != nil {
-		return err
+		return fmt.Errorf("%w (update manually from %s)", err, dlURL)
 	}
 
 	got, err := sha256File(stage)
@@ -176,7 +190,7 @@ func Check(serverURL, currentVersion string) error {
 	}
 
 	if err := verifyStagedBinary(overallCtx, stage, v.Version); err != nil {
-		return fmt.Errorf("staged binary failed start check: %w", err)
+		return fmt.Errorf("staged binary failed start check: %w (update manually from %s)", err, dlURL)
 	}
 
 	// Acquire an exclusive lock file around the final disk check + swap so
@@ -247,6 +261,30 @@ func acquireSwapLock(exe string, staleAfter time.Duration) (unlock func(), locke
 		return nil, false, nil
 	}
 	return func() { _ = os.Remove(lockPath) }, true, nil
+}
+
+func triedFilePath(exe string) string {
+	return exe + ".update-tried"
+}
+
+func recentlyTried(exe, want string, maxAge time.Duration) bool {
+	path := triedFilePath(exe)
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	if time.Since(info.ModTime()) >= maxAge {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(string(data)), want)
+}
+
+func recordTried(exe, want string) {
+	_ = os.WriteFile(triedFilePath(exe), []byte(strings.ToLower(want)+"\n"), 0o600)
 }
 
 func isValidSHA256(s string) bool {
@@ -333,9 +371,7 @@ func download(ctx context.Context, cli *http.Client, urlStr, dest string) error 
 
 // verifyStagedBinary runs the downloaded executable with --version and confirms
 // it starts cleanly and reports the exact version advertised by the server.
-func verifyStagedBinary(parent context.Context, stage, wantVersion string) error {
-	ctx, cancel := context.WithTimeout(parent, startCheckTimeout)
-	defer cancel()
+func verifyStagedBinary(ctx context.Context, stage, wantVersion string) error {
 	cmd := exec.CommandContext(ctx, stage, "--version")
 	cmd.Env = append(envWithout(os.Environ(), updatedFromEnv, "GOSPEL_AUTO_UPDATE"),
 		"GOSPEL_AUTO_UPDATE=false",

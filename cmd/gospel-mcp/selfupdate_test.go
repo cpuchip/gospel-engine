@@ -394,13 +394,15 @@ func TestSelfUpdateVerification(t *testing.T) {
 	t.Run("mismatched_binary_version_refuses_swap_across_starts", func(t *testing.T) {
 		// Server advertises 2.0.0, but serves a binary whose baked-in version
 		// is "dev" (e.g., VERSION set on server only). Must refuse before swap
-		// on every start, leaving exe and .prev untouched.
+		// on start 1, record the tried sum, and skip downloading on start 2
+		// (answering in under 1 s with 0 additional fetches).
 		devSrc := buildMCPBinary(t, buildDir, "dev-"+binName, "dev")
 		devBytes, err := os.ReadFile(devSrc)
 		if err != nil {
 			t.Fatal(err)
 		}
 		devSum := sha256Hex(devBytes)
+		var dlHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/api/version":
@@ -409,6 +411,7 @@ func TestSelfUpdateVerification(t *testing.T) {
 					"sha256": map[string]string{binName: devSum},
 				})
 			case "/download/" + binName:
+				dlHits.Add(1)
 				_, _ = w.Write(devBytes)
 			default:
 				http.NotFound(w, r)
@@ -421,7 +424,9 @@ func TestSelfUpdateVerification(t *testing.T) {
 		orig := copyFile(t, oldSrc, exe)
 
 		for start := 1; start <= 2; start++ {
+			started := time.Now()
 			gotVer, stderr, err := runInitialize(t, exe, srv.URL)
+			elapsed := time.Since(started)
 			if err != nil {
 				t.Fatalf("start %d failed: %v\nstderr: %s", start, err, stderr)
 			}
@@ -435,7 +440,247 @@ func TestSelfUpdateVerification(t *testing.T) {
 			if _, err := os.Stat(exe + ".prev"); err == nil {
 				t.Errorf("start %d: .prev created despite version mismatch", start)
 			}
+			if start == 2 && elapsed >= time.Second {
+				t.Errorf("start 2 took %s, want < 1s", elapsed)
+			}
 			assertNoStageLeftovers(t, work)
+		}
+		if got := dlHits.Load(); got != 1 {
+			t.Errorf("expected 1 total download across 2 starts, got %d", got)
+		}
+	})
+
+	t.Run("slow_download_caps_at_8s_and_second_start_skips", func(t *testing.T) {
+		// Download trickles for 12 s while the caller gives up at 10 s (Codex
+		// default). Start 1 must time out inside the 8 s cap, log the manual
+		// download URL, and still answer 1.0.0; start 2 must answer 1.0.0 in
+		// under 1 s with 0 additional fetches.
+		var dlHits atomic.Int32
+		stop := make(chan struct{})
+		defer close(stop)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/version":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"version": "2.0.0", "api": "v1", "binaries": []string{binName},
+					"sha256": map[string]string{binName: newSum},
+				})
+			case "/download/" + binName:
+				dlHits.Add(1)
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(newBytes)))
+				fl, _ := w.(http.Flusher)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(newBytes[:1024])
+				if fl != nil {
+					fl.Flush()
+				}
+				select {
+				case <-time.After(12 * time.Second):
+					_, _ = w.Write(newBytes[1024:])
+				case <-r.Context().Done():
+				case <-stop:
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		work := t.TempDir()
+		exe := filepath.Join(work, binName)
+		copyFile(t, oldSrc, exe)
+
+		gotVer1, stderr1, err := runInitialize(t, exe, srv.URL)
+		if err != nil {
+			t.Fatalf("start 1 failed (timed out caller at 10s?): %v\nstderr: %s", err, stderr1)
+		}
+		if gotVer1 != "1.0.0" {
+			t.Errorf("start 1: got version %q, want 1.0.0", gotVer1)
+		}
+		wantURL := srv.URL + "/download/" + binName
+		if !strings.Contains(stderr1, wantURL) {
+			t.Errorf("start 1 stderr missing manual download URL %q\nstderr: %s", wantURL, stderr1)
+		}
+		if got := dlHits.Load(); got != 1 {
+			t.Errorf("after start 1: expected 1 download, got %d", got)
+		}
+
+		started := time.Now()
+		gotVer2, stderr2, err := runInitialize(t, exe, srv.URL)
+		elapsed := time.Since(started)
+		if err != nil {
+			t.Fatalf("start 2 failed: %v\nstderr: %s", err, stderr2)
+		}
+		if gotVer2 != "1.0.0" {
+			t.Errorf("start 2: got version %q, want 1.0.0", gotVer2)
+		}
+		if elapsed >= time.Second {
+			t.Errorf("start 2 took %s, want < 1s", elapsed)
+		}
+		if got := dlHits.Load(); got != 1 {
+			t.Errorf("expected 0 fetches on start 2 (1 total), got %d total", got)
+		}
+		assertNoStageLeftovers(t, work)
+	})
+
+	t.Run("killed_mid_download_second_start_skips", func(t *testing.T) {
+		// Even if a caller kills the process mid-download before the 8 s cap,
+		// <exe>.update-tried was written BEFORE downloading so start 2 skips
+		// immediately in under 1 s with 0 fetches.
+		var dlHits atomic.Int32
+		dlStarted := make(chan struct{}, 4)
+		stop := make(chan struct{})
+		defer close(stop)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/version":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"version": "2.0.0", "api": "v1", "binaries": []string{binName},
+					"sha256": map[string]string{binName: newSum},
+				})
+			case "/download/" + binName:
+				dlHits.Add(1)
+				select {
+				case dlStarted <- struct{}{}:
+				default:
+				}
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(newBytes)))
+				fl, _ := w.(http.Flusher)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(newBytes[:1024])
+				if fl != nil {
+					fl.Flush()
+				}
+				select {
+				case <-r.Context().Done():
+				case <-stop:
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		work := t.TempDir()
+		exe := filepath.Join(work, binName)
+		copyFile(t, oldSrc, exe)
+
+		// Start 1: kill the child as soon as the download request arrives.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, exe)
+		cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}` + "\n")
+		for _, e := range os.Environ() {
+			if strings.HasPrefix(e, "GOSPEL_") {
+				continue
+			}
+			cmd.Env = append(cmd.Env, e)
+		}
+		cmd.Env = append(cmd.Env,
+			"GOSPEL_ENGINE_URL="+srv.URL,
+			"GOSPEL_AUTO_UPDATE=true",
+			"GOSPEL_AUTO_UPDATE_GATE=off",
+		)
+		if err := cmd.Start(); err != nil {
+			cancel()
+			t.Fatalf("start 1 exec: %v", err)
+		}
+		select {
+		case <-dlStarted:
+		case <-ctx.Done():
+			cancel()
+			t.Fatalf("start 1 never began downloading")
+		}
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		cancel()
+
+		started := time.Now()
+		gotVer2, stderr2, err := runInitialize(t, exe, srv.URL)
+		elapsed := time.Since(started)
+		if err != nil {
+			t.Fatalf("start 2 failed: %v\nstderr: %s", err, stderr2)
+		}
+		if gotVer2 != "1.0.0" {
+			t.Errorf("start 2: got version %q, want 1.0.0", gotVer2)
+		}
+		if elapsed >= time.Second {
+			t.Errorf("start 2 took %s, want < 1s", elapsed)
+		}
+		if got := dlHits.Load(); got != 1 {
+			t.Errorf("expected 0 fetches on start 2 (1 total), got %d total", got)
+		}
+	})
+
+	t.Run("new_sha_on_server_tried_immediately", func(t *testing.T) {
+		// A fresh .update-tried mark for an older sha256 must NOT block an
+		// immediate update when the server advertises a different sha256.
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binDir, binName), newBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		apiSrv := &api.Server{
+			Cfg: &config.Config{
+				Version:         "2.0.0",
+				MCPBinariesPath: binDir,
+			},
+		}
+		httpSrv := httptest.NewServer(apiSrv.Router())
+		defer httpSrv.Close()
+
+		work := t.TempDir()
+		exe := filepath.Join(work, binName)
+		copyFile(t, oldSrc, exe)
+		otherSum := strings.Repeat("a", 64)
+		if otherSum == newSum {
+			otherSum = strings.Repeat("b", 64)
+		}
+		if err := os.WriteFile(exe+".update-tried", []byte(otherSum+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		gotVer, stderr, err := runInitialize(t, exe, httpSrv.URL)
+		if err != nil {
+			t.Fatalf("run failed: %v\nstderr: %s", err, stderr)
+		}
+		if gotVer != "2.0.0" {
+			t.Errorf("got version %q, want 2.0.0 (new sha256 should not be blocked by old mark)", gotVer)
+		}
+	})
+
+	t.Run("stale_tried_mark_over_24h_retries", func(t *testing.T) {
+		// An .update-tried mark for the same sha256 older than 24 h must be
+		// retried and succeed.
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binDir, binName), newBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		apiSrv := &api.Server{
+			Cfg: &config.Config{
+				Version:         "2.0.0",
+				MCPBinariesPath: binDir,
+			},
+		}
+		httpSrv := httptest.NewServer(apiSrv.Router())
+		defer httpSrv.Close()
+
+		work := t.TempDir()
+		exe := filepath.Join(work, binName)
+		copyFile(t, oldSrc, exe)
+		mark := exe + ".update-tried"
+		if err := os.WriteFile(mark, []byte(newSum+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		past := time.Now().Add(-25 * time.Hour)
+		if err := os.Chtimes(mark, past, past); err != nil {
+			t.Fatal(err)
+		}
+
+		gotVer, stderr, err := runInitialize(t, exe, httpSrv.URL)
+		if err != nil {
+			t.Fatalf("run failed: %v\nstderr: %s", err, stderr)
+		}
+		if gotVer != "2.0.0" {
+			t.Errorf("got version %q, want 2.0.0 (stale mark >24h should retry)", gotVer)
 		}
 	})
 
