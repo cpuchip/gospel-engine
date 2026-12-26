@@ -35,6 +35,46 @@
   button.danger { background: var(--bad); }
   form.inline { display: inline; }
   .row { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+  .status-live { color: var(--good); }
+  .status-expired { color: var(--warn); }
+  .status-ended { color: var(--muted); }
+  table.card-table td.card-date, table.card-table td.card-status, table.card-table td.card-action button { white-space: nowrap; }
+  table.card-table td.card-code code { word-break: normal; overflow-wrap: anywhere; }
+  table.card-table td.card-name { overflow-wrap: anywhere; }
+  @media (max-width: 640px) {
+    .card-scroll { overflow-x: visible; }
+    table.card-table, table.card-table tbody, table.card-table tr, table.card-table td {
+      display: block; width: 100%;
+    }
+    table.card-table thead { display: none; }
+    table.card-table tr {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+      padding: 0.7rem 0.85rem; margin-bottom: 0.75rem;
+    }
+    table.card-table td {
+      display: flex; justify-content: space-between; align-items: baseline; gap: 0.75rem;
+      padding: 0.22rem 0; border-bottom: 0; text-align: right;
+    }
+    table.card-table td::before {
+      content: attr(data-label); color: var(--muted); font-size: 0.85rem;
+      text-align: left; flex: 0 0 auto;
+    }
+    table.card-table td.card-code code { max-width: 65%; text-align: right; }
+    table.card-table td.card-name {
+      display: block; text-align: left; font-weight: 600; font-size: 1rem;
+      padding-bottom: 0.35rem; margin-bottom: 0.25rem; border-bottom: 1px solid var(--border);
+    }
+    table.card-table td.card-name::before {
+      content: attr(data-label); display: block; font-size: 0.78rem; font-weight: 400;
+      color: var(--muted); margin-bottom: 0.1rem;
+    }
+    table.card-table td.card-action {
+      display: block; text-align: left; padding-top: 0.55rem; margin-top: 0.3rem;
+      border-top: 1px solid var(--border);
+    }
+    table.card-table td.card-action::before { content: none; }
+    table.card-table td.card-action:empty { display: none; }
+  }
   footer { margin-top: 3rem; color: var(--muted); font-size: 0.9rem; }
 </style>
 </head>

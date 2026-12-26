@@ -38,14 +38,21 @@
 
   <h2>Your keys</h2>
   {{if .Keys}}
-  <div class="scroll"><table>
-    <tr><th>Name</th><th>Key starts</th><th>Created</th><th>Last used</th><th>Expires</th><th>Status</th><th></th></tr>
+  <div class="scroll card-scroll"><table class="card-table">
+    <thead><tr><th>Name</th><th>Key starts</th><th>Created</th><th>Last used</th><th>Expires</th><th>Status</th><th></th></tr></thead>
+    <tbody>
     {{range .Keys}}
     <tr>
-      <td>{{.Name}}</td><td><code>{{.Prefix}}…</code></td><td>{{.Created}}</td><td>{{.LastUsed}}</td><td>{{.Expires}}</td><td>{{.Status}}</td>
-      <td>{{if .Live}}<form class="inline" method="post" action="/keys/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="quiet" type="submit">Revoke</button></form>{{end}}</td>
+      <td class="card-name" data-label="Name">{{.Name}}</td>
+      <td class="card-code" data-label="Key starts"><code>{{.Prefix}}…</code></td>
+      <td class="card-date" data-label="Created">{{.Created}}</td>
+      <td data-label="Last used">{{.LastUsed}}</td>
+      <td class="card-date" data-label="Expires">{{.Expires}}</td>
+      <td class="card-status" data-label="Status"><span class="{{if eq .Status "live"}}status-live{{else if eq .Status "expired"}}status-expired{{else}}status-ended{{end}}">{{.Status}}</span></td>
+      <td class="card-action">{{if .Live}}<form class="inline" method="post" action="/keys/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="quiet" type="submit">Revoke</button></form>{{end}}</td>
     </tr>
     {{end}}
+    </tbody>
   </table></div>
   {{else}}
   <p class="muted">No keys yet.</p>
@@ -57,15 +64,21 @@
   {{if .OAuthError}}
   <div class="panel error">{{.OAuthError}}</div>
   {{else if .OAuthGrants}}
-  <div class="scroll"><table>
-    <tr><th>App (self-reported)</th><th>Destination</th><th>Created</th><th>Last used</th><th>Expires</th><th>Status</th><th></th></tr>
+  <div class="scroll card-scroll"><table class="card-table">
+    <thead><tr><th>App (self-reported)</th><th>Destination</th><th>Created</th><th>Last used</th><th>Expires</th><th>Status</th><th></th></tr></thead>
+    <tbody>
     {{range .OAuthGrants}}
     <tr>
-      <td>{{.Name}}</td>
-      <td><code>{{.Target}}</code></td><td>{{.Created}}</td><td>{{.LastUsed}}</td><td>{{.Expires}}</td><td>{{.Status}}</td>
-      <td>{{if .Live}}<form class="inline" method="post" action="/oauth/grants/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="quiet" type="submit">Sign out</button></form>{{end}}</td>
+      <td class="card-name" data-label="App (self-reported)">{{.Name}}</td>
+      <td class="card-code" data-label="Destination"><code>{{.Target}}</code></td>
+      <td class="card-date" data-label="Created">{{.Created}}</td>
+      <td data-label="Last used">{{.LastUsed}}</td>
+      <td class="card-date" data-label="Expires">{{.Expires}}</td>
+      <td class="card-status" data-label="Status"><span class="{{if eq .Status "live"}}status-live{{else if eq .Status "expired"}}status-expired{{else}}status-ended{{end}}">{{.Status}}</span></td>
+      <td class="card-action">{{if .Live}}<form class="inline" method="post" action="/oauth/grants/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="quiet" type="submit">Sign out</button></form>{{end}}</td>
     </tr>
     {{end}}
+    </tbody>
   </table></div>
   {{if gt .OAuthLive 0}}
   <p><form class="inline" method="post" action="/oauth/grants/revoke-all"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet" type="submit">Sign out all apps</button></form></p>
