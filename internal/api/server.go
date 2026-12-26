@@ -3,15 +3,21 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cpuchip/gospel-engine/internal/auth"
@@ -41,6 +47,15 @@ type Server struct {
 	Citations *citations.Client  // BYU Scripture Citation Index lookups; nil answers 503
 	Signin    *signin.Handler    // Google sign-in, the key page and /privacy; nil serves none of them
 	Started   time.Time
+
+	binSumMu    sync.Mutex
+	binSumCache map[string]cachedBinSum
+}
+
+type cachedBinSum struct {
+	size    int64
+	modTime time.Time
+	sum     string
 }
 
 // Router builds the full chi router.
@@ -151,10 +166,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 // ============================================================================
 
 func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
+	binaries, sums := s.listMCPBinariesWithSHA256()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":  s.Cfg.Version,
 		"api":      "v1",
-		"binaries": s.listMCPBinaries(),
+		"binaries": binaries,
+		"sha256":   sums,
 	})
 }
 
@@ -740,13 +757,54 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, full)
 }
 
-func (s *Server) listMCPBinaries() []string {
+func (s *Server) listMCPBinariesWithSHA256() ([]string, map[string]string) {
 	matches, _ := filepath.Glob(filepath.Join(s.Cfg.MCPBinariesPath, "gospel-mcp-*"))
+	sort.Strings(matches)
 	out := make([]string, 0, len(matches))
+	sums := make(map[string]string, len(matches))
 	for _, m := range matches {
-		out = append(out, filepath.Base(m))
+		info, err := os.Stat(m)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		name := filepath.Base(m)
+		out = append(out, name)
+		sum, err := s.binarySHA256(m, info)
+		if err != nil {
+			log.Printf("version: hashing %s: %v", name, err)
+			continue
+		}
+		sums[name] = sum
 	}
-	return out
+	return out, sums
+}
+
+func (s *Server) binarySHA256(path string, info os.FileInfo) (string, error) {
+	s.binSumMu.Lock()
+	if c, ok := s.binSumCache[path]; ok && c.size == info.Size() && c.modTime.Equal(info.ModTime()) {
+		s.binSumMu.Unlock()
+		return c.sum, nil
+	}
+	s.binSumMu.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+
+	s.binSumMu.Lock()
+	if s.binSumCache == nil {
+		s.binSumCache = map[string]cachedBinSum{}
+	}
+	s.binSumCache[path] = cachedBinSum{size: info.Size(), modTime: info.ModTime(), sum: sum}
+	s.binSumMu.Unlock()
+	return sum, nil
 }
 
 // ============================================================================

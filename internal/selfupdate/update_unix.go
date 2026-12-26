@@ -8,7 +8,7 @@ import (
 	"syscall"
 )
 
-func swapAndReexec(exe, staged, newVersion string) error {
+func swapAndReexec(exe, staged, fromVersion string) error {
 	prev := exe + ".prev"
 	_ = os.Remove(prev)
 	// rename is atomic; the running process keeps its file handle.
@@ -20,6 +20,12 @@ func swapAndReexec(exe, staged, newVersion string) error {
 		return fmt.Errorf("renaming staged: %w", err)
 	}
 	args := append([]string{exe}, os.Args[1:]...)
-	env := append(os.Environ(), "GOSPEL_UPDATED_FROM_VERSION="+newVersion)
-	return syscall.Exec(exe, args, env)
+	env := append(envWithout(os.Environ(), updatedFromEnv), updatedFromEnv+"="+fromVersion)
+	if err := syscall.Exec(exe, args, env); err != nil {
+		// Exec failed; restore previous binary so the next launch still works.
+		_ = os.Remove(exe)
+		_ = os.Rename(prev, exe)
+		return fmt.Errorf("exec updated binary: %w", err)
+	}
+	return nil
 }

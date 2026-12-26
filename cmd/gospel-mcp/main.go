@@ -34,6 +34,11 @@ var version = "dev"
 const defaultEndpoint = "https://engine.ibeco.me"
 
 func main() {
+	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-version" || os.Args[1] == "version") {
+		fmt.Println("gospel-mcp " + version)
+		return
+	}
+
 	endpoint := envOr("GOSPEL_ENGINE_URL", defaultEndpoint)
 	token := os.Getenv("GOSPEL_ENGINE_TOKEN")
 	autoUpdate := envOr("GOSPEL_AUTO_UPDATE", "true") != "false"
